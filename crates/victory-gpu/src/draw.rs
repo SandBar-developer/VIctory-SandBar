@@ -6394,12 +6394,18 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        let made = host.make_at(index, &view);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
+                        }
+                        // Not made: the neutral texture, unless
+                        // `VICTORY_NO_NEUTRAL` makes it now that its upload
+                        // is in this list, or shows its tiny copy.
+                        if !made && crate::descriptor::host::is_texture_view(&view) {
+                            host.table_slot_unmade(index, &view, kind.is_some());
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it

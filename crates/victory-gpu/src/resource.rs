@@ -2179,6 +2179,47 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether the title fills a texture it placed in memory with the resource
+/// description `desc` (as words) itself ([`fills`]).
+/// Ported from Darner with noneutral (PLAN A1).
+#[cfg(windows)]
+pub(crate) fn placed_fills(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    fills(&d)
+}
+
+/// The words of the shader view a texture's own view is (a view written
+/// without a description: format, dimension, mapping, a pad, then the
+/// first level, levels, first slice and slices), as the title's views are
+/// kept (`crate::descriptor::View`); `None` for a buffer.
+/// Ported from Darner with noneutral (PLAN A1).
+#[cfg(windows)]
+pub(crate) fn own_view_words(this: This) -> Option<[u32; 10]> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    let slices = u32::from(d.depth_or_array_size.max(1));
+    let samples = d.sample_count > 1;
+    // SRV dimensions: 1D 2, 1D array 3, 2D 4, 2D array 5, 2D multisampled
+    // 6 and its array 7, 3D 8.
+    let dimension = match d.dimension {
+        2 if slices > 1 => 3,
+        2 => 2,
+        3 if samples && slices > 1 => 7,
+        3 if samples => 6,
+        3 if slices > 1 => 5,
+        3 => 4,
+        TEXTURE_3D => 8,
+        _ => return None,
+    };
+    // (Only arrays have slices there: other dimensions keep a plane or a
+    // clamp in those words.)
+    let array = if matches!(dimension, 3 | 5 | 7) { slices } else { 0 };
+    Some([d.format, dimension, 0, 0, 0, u32::MAX, 0, array, 0, 0])
+}
+
 /// Whether a texture described by `desc` gets its host copy when a view of
 /// it is written into a view heap, instead of on its first use: one the
 /// host writes through unordered access alone (no target or depth flag)
@@ -5832,7 +5873,8 @@ pub(crate) fn texture_bytes(this: This) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Also used by noneutral (PLAN A1); not diagnostics-only on Darner.
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
