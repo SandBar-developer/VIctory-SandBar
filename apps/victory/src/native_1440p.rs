@@ -17,6 +17,17 @@
 //! at 0 and no legacy size, so with a 1440p output its menus and HUD were laid
 //! out on a 2560x1440 stage with their 4K-sized content, 1.5 times too large.
 //!
+//! At an output other than the stock 2560x1440 the wide case is handled by
+//! [`wide`]: the image's SDR mode is patched to the output's size (the title's
+//! screen size and pause map follow the mode it is told, and a 4K mode with a
+//! 3440x1440 output left the picture 2560 columns wide: the seam at 74.4%,
+//! 2560/3440, and the ghosted half-head of issues 4015 4044 4058), the legacy
+//! UI stage is widened while keeping its authored 2160 lines, and the pool is
+//! sized for both. Verified at 3440x1440 on an RTX 5070 Ti, Series X, DLSS
+//! Performance, frame generation 2x: the pause screen, its map and the world
+//! fill the screen with no edge at column 2560. 32:9, HDR, DLSS off and DLAA
+//! are not verified; see the pull request.
+//!
 //! Ported from DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
 //! against the stock bytes first: another build is refused, not patched.
@@ -49,17 +60,27 @@ fn allow_modded() -> bool {
 /// or taller than 16:9) gets 2560x1440 (see [`for_monitor`]).
 pub(super) fn size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    if STOCK.load(std::sync::atomic::Ordering::Relaxed) {
+        return DEFAULT;
+    }
     *SIZE.get_or_init(|| {
         let asked = std::env::var("VICTORY_NATIVE_SIZE").ok().and_then(|v| {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
         match asked {
-            Some(size) if usable(size) => size,
-            // The monitor's shape only with VICTORY_NATIVE_WIDE=1: a wider
-            // output (3440x1440) breaks the picture past 2560 columns (the
-            // title's upscaler and window stay 2560 wide: a seam at 74.4%,
-            // a ghosted half-head; issues 4015 4044 4058 3735 3707 3246).
+            Some(size) if usable(size) => {
+                if (size.0, size.1) != DEFAULT && !usable_here(size) {
+                    eprintln!("display        {size:?} cannot be shown 1:1 by this monitor; using 2560x1440");
+                    return DEFAULT;
+                }
+                size
+            }
+            // The monitor's shape only with VICTORY_NATIVE_WIDE=1. The seam
+            // the unpatched tree has (a 3440x1440 output with a 2560-wide
+            // window: 74.4%, issues 4015 4044 4058) is fixed by [`wide`] when
+            // the monitor can show the size; the switch stays opt-in because
+            // only 3440x1440 among these shapes was run.
             _ if std::env::var("VICTORY_NATIVE_WIDE").as_deref() == Ok("1") => {
                 monitor_size().map_or(DEFAULT, for_monitor)
             }
@@ -73,6 +94,37 @@ const DEFAULT: (u32, u32) = (2560, 1440);
 
 fn usable((w, h): (u32, u32)) -> bool {
     (1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0
+}
+
+/// Whether the main monitor can present `size` 1:1. The UI targets follow the
+/// presented window, which `lifecycle::fit` shrinks to the screen, so a size
+/// the screen must shrink cannot take the wide path: the pool would leave more
+/// than the 0x1FFFFF the title's UI setup allows and stop at `0x247AF2D`.
+fn usable_here((w, h): (u32, u32)) -> bool {
+    let (mw, mh) = physical_monitor_size().or_else(monitor_size).unwrap_or((0, 0));
+    mw >= w && mh >= h
+}
+
+/// The main monitor's mode in physical pixels. `EnumDisplaySettings` is not
+/// virtualised by the desktop's DPI scaling, which `GetSystemMetrics` is
+/// before the process is DPI aware (a 3440x1440 desktop at 125% reads
+/// 2752x1152 and would silently fall back to 2560x1440).
+#[cfg(windows)]
+fn physical_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, DEVMODEW};
+    // SAFETY: a plain struct of zeros, its size set, filled by the system.
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = u16::try_from(std::mem::size_of::<DEVMODEW>()).ok()?;
+    // SAFETY: a valid DEVMODEW of the size given; the null name asks for the
+    // display the desktop is on.
+    let shown = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (shown != 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// Not Windows: nothing to ask.
+#[cfg(not(windows))]
+fn physical_monitor_size() -> Option<(u32, u32)> {
+    None
 }
 
 /// The output size for a monitor of `w` by `h` pixels (see [`size`]).
@@ -144,16 +196,73 @@ const SETTINGS_COPY_LEN: usize = 11;
 const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
 
+/// The legacy UI size written into the settings: 3840x2160 as on Series S at
+/// 2560x1440, or the wide output's own size when wider. A 16:9 legacy layout
+/// mapped onto a 21:9 output stretched the picture (the fix carried over from
+/// the VIctory-NVIDIA clean build; a wider SDR mode alone left the title's
+/// window and upscaler 2560 wide, the seam at 74.4%).
+/// Whether this output is the wide case this patch takes over: wider than the
+/// stock 2560 columns, wider than 16:9, at least 1440 lines, and a mode the
+/// main monitor can show 1:1 (see [`usable_here`]). Anything else keeps the
+/// stock bytes; that is what makes 2560x1440 byte-identical.
+pub(super) fn wide() -> bool {
+    let (w, h) = size();
+    if w <= DEFAULT.0 || h < DEFAULT.1 || u64::from(w) * 9 <= u64::from(h) * 16 {
+        return false;
+    }
+    usable_here((w, h))
+}
+
+/// Keeps the output at the stock 2560x1440 for the rest of the process. Used
+/// when a wide output would render a full-size scene, which the title's heaps
+/// are not sized for (measured 2026-12-02: with DLSS off at 3440x1440 the
+/// title stops in its scene allocator before the first frame).
+pub(super) fn force_stock() {
+    STOCK.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`force_stock`]; read by [`size`].
+static STOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The legacy UI size written into the settings at `output`: the stage the
+/// menus, the HUD and the pause map are authored for. It is 2160 lines tall
+/// and 16:9 (3840x2160, as Series S's preset has it) and its content is
+/// absolute, so it must keep that height: writing the output's own size made
+/// menus and map icons 1.5 times too large (`01e35e48`, `0c0d4662`). A wider
+/// output widens the stage to the output's shape instead: 5160x2160 at
+/// 3440x1440, which is the same 2/3 scale onto the output as 3840x2160 is at
+/// 2560x1440.
+fn legacy_ui_size((w, h): (u32, u32)) -> (u32, u32) {
+    if h == 0 {
+        return (LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT);
+    }
+    let width = u64::from(w) * u64::from(LEGACY_UI_HEIGHT) / u64::from(h);
+    let width = u32::try_from(width).unwrap_or(u32::MAX).max(LEGACY_UI_WIDTH);
+    (width / 8 * 8, LEGACY_UI_HEIGHT)
+}
+
+/// The UI pool's size: two `legacy` surfaces and two `targets`, rounded up to
+/// 2 MiB. The rounding is what keeps the pool's leftover under the 0x1FFFFF
+/// the title's UI setup asserts on (`0x247AF25`, `int3` at `0x247AF2D`).
+fn ui_pool_size(legacy: (u32, u32), targets: (u32, u32)) -> Result<u32> {
+    Ok(u32::try_from(
+        (ui_surface_bytes(legacy.0, legacy.1)? * 2 + ui_surface_bytes(targets.0, targets.1)? * 2)
+            .next_multiple_of(2 << 20),
+    )?)
+}
+
 /// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
-/// then the three settings as Series S has them, with a 2560x1440 output, and
-/// the jump back after the patched site.
+/// then the three settings as Series S's preset has them, with the legacy UI
+/// size at [`legacy_ui_size`] and the output [`size`], and the jump back after
+/// the patched site.
 fn settings_cave_bytes() -> Result<Vec<u8>> {
     let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let (legacy_width, legacy_height) = legacy_ui_size(size());
     let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
     cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
     cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
-    cave.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
+    cave.extend_from_slice(&pair(legacy_width, legacy_height));
     cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
     cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
     cave.extend_from_slice(&pair(width(), height()));
@@ -191,39 +300,54 @@ fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     Ok(texture.size.next_multiple_of(64 * 1024))
 }
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
+/// Patches `image` for the output [`size`] gives (2560x1440 unless one was
+/// asked for); the scene is drawn at that size, or at 1920x1080 with
+/// `render_1080p`. Returns the scene's size.
 pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
     ensure!(
         allow_modded() || image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD} (set {ALLOW_MODDED_ENV}=1 to allow a modded copy)"
     );
 
-    // The SDR mode stays at stock 3840x2160: the pause map's targets and the
-    // title's screen size follow the layout size, which stays 4K as on
-    // Series S. Only checked here.
-    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    // The SDR mode is the size the title's screen and pause map are laid out
+    // for. At 2560x1440 it stays at stock 3840x2160, as Series S's preset has
+    // it. A wider output patches it to the output's size: with the mode left
+    // at 4K and only `VICTORY_DISPLAY_MODE` (the DXGI size) at 3440x1440, the
+    // title's window stayed 2560 wide and the rest of the picture was stale
+    // (the seam at 74.4%, 2560/3440; issues 4015 4044 4058). The four bytes at
+    // `+8` (refresh rate, format, flags) are the stock mode's and stay as they
+    // are; the stock size is checked before it is overwritten.
+    let mode = field::<16>(image, SDR_MODE)?;
+    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
+    let output = size();
+    if wide() {
+        ensure!(
+            mode[..4] == u32::to_le_bytes(3840)[..] && mode[4..8] == u32::to_le_bytes(2160)[..],
+            "unexpected Series X SDR mode size"
+        );
+        mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+    }
 
-    // With the legacy UI flag set, the UI setup makes two 3840x2160 legacy
-    // UI surfaces and two 2560x1440 UI targets in one pool, and asserts that
-    // no more than 0x1FFFFF of it is left over (`0x247AF25`). Rounded to
-    // 2 MiB: 0x5E00000 (94 MiB). The stock Series X 64 MiB had no room for
-    // the legacy surfaces (the title's allocator asserted, `int3` at
-    // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
-    // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
-    // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
-    let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
-            .next_multiple_of(2 << 20),
-    )?;
+    // With the legacy UI flag set, the UI setup makes two legacy UI surfaces
+    // and two output-sized UI targets in one pool, and asserts that no more
+    // than 0x1FFFFF of it is left over (`0x247AF25`). At 2560x1440 that is
+    // 3840x2160 twice and 2560x1440 twice: 0x5E00000 (94 MiB). The stock
+    // Series X 64 MiB had no room for the legacy surfaces (the title's
+    // allocator asserted, `int3` at `0x56A2AFD`). The targets follow the
+    // presented window, so a wider output gets wide targets; sizing the pool
+    // for 3440 targets while the window stayed 2560 left more than 0x1FFFFF
+    // over and every start stopped at the assert (`int3` at `0x247AF2D`).
+    let targets = if wide() { output } else { DEFAULT };
+    let pool_size = ui_pool_size(legacy_ui_size(output), targets)?;
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
-    // legacy UI size 3840x2160), with a 2560x1440 output, written into the
-    // title's settings each time they are stored. The rest of the preset
-    // stays Series X.
+    // legacy UI size 3840x2160 at 2560x1440, wider at a wider output), with
+    // the output's size, written into the title's settings each time they are
+    // stored. The rest of the preset stays Series X.
     let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
     ensure!(same(&site[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
     let cave = field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?;
@@ -234,10 +358,18 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (width(), height()) };
-    *scale = (render_width as f32 / width() as f32).to_le_bytes();
+    // The 1080p scene is 16:9: the scale is one number for both axes, so at a
+    // 21:9 output it would render 1920x804 and be stretched back up. Ignored
+    // there, with a line, rather than made anamorphic.
+    if render_1080p && wide() {
+        eprintln!("display        VICTORY_RENDER_1080P is ignored at a wide output; the scene is the output's size");
+    }
+    let render_1080p = render_1080p && !wide();
+    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (output.0, output.1) };
+    *scale = (render_width as f32 / output.0 as f32).to_le_bytes();
     // The Settings preview panels' viewport (`0x58048D4`) loads the legacy
-    // UI size, which is right with the legacy flag set: left stock.
+    // UI size, which is right with the legacy flag set: left stock (it is the
+    // widened 2160-line stage at a wide output, like the menus).
     Ok((render_width, render_height))
 }
 
@@ -379,14 +511,25 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
+        let output = size();
+        let scenes = if wide() { vec![(false, output)] } else { vec![(false, output), (true, (1920, 1080))] };
+        for (render_1080p, scene) in scenes {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
-            assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+            let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
+            if wide() {
+                assert_eq!(mode[..4], output.0.to_le_bytes()[..]);
+                assert_eq!(mode[4..8], output.1.to_le_bytes()[..]);
+            } else {
+                assert!(same(&mode[..], STOCK_SDR_MODE));
+            }
             let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((width() as f32 * scale) as u32, scene.0);
-            // The UI pool holds two legacy surfaces and two 1440p targets.
-            assert_eq!(*field::<5>(&mut image, UI_POOL).unwrap(), [0xb9, 0x00, 0x00, 0xe0, 0x05]);
+            assert_eq!((output.0 as f32 * scale) as u32, scene.0);
+            // The UI pool holds two legacy surfaces and two output-sized targets.
+            let targets = if wide() { output } else { DEFAULT };
+            let pool = *field::<5>(&mut image, UI_POOL).unwrap();
+            assert_eq!(pool[0], 0xb9);
+            assert_eq!(u32::from_le_bytes(pool[1..].try_into().unwrap()), ui_pool_size(legacy_ui_size(output), targets).unwrap());
             // The settings copy jumps to the cave, whose jump comes back
             // right after the patched site.
             assert_eq!(*field::<SETTINGS_COPY_LEN>(&mut image, SETTINGS_COPY).unwrap(), settings_copy_bytes().unwrap());
@@ -464,5 +607,18 @@ mod tests {
         let changed = stock.iter().zip(&image.bytes).filter(|(a, b)| a != b).count();
         assert!((1..=4).contains(&changed));
         assert!(prepare_native_scene(&mut image).is_err());
+    }
+
+    #[test]
+    fn the_legacy_stage_keeps_its_height_and_the_pool_follows() {
+        // The authored stage: 2160 lines, 16:9 at 2560x1440, widened to the
+        // output's shape rather than made shorter.
+        assert_eq!(legacy_ui_size((2560, 1440)), (3840, 2160));
+        assert_eq!(legacy_ui_size((3440, 1440)), (5160, 2160));
+        assert_eq!(legacy_ui_size((5120, 1440)), (7680, 2160));
+        // Two legacy surfaces and two targets, rounded to 2 MiB: the stock
+        // 0x5E00000 the fixture test has always pinned, and 0x8000000 wide.
+        assert_eq!(ui_pool_size((3840, 2160), (2560, 1440)).unwrap(), 0x05e0_0000);
+        assert_eq!(ui_pool_size((5160, 2160), (3440, 1440)).unwrap(), 0x0800_0000);
     }
 }
