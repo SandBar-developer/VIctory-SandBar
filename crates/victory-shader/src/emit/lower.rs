@@ -14946,7 +14946,7 @@ impl<'a> Lower<'a> {
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
-                let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
+                let (t, f) = (self.edge(b, taken)?, self.edge(b, not_taken)?);
                 for (to, via) in [(taken, t), (not_taken, f)] {
                     if !back(self, to) {
                         // From an edge block, or from here.
@@ -15189,21 +15189,37 @@ impl<'a> Lower<'a> {
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
-    fn edge(&mut self, from: usize, to: usize) -> usize {
-        let target = self.block[to].expect("reachable");
-        let preds = self.x.p.blocks[to]
-            .preds
-            .iter()
-            .filter(|&&q| self.block[q].is_some())
-            .count();
+    ///
+    /// #57: a program arriving from the title's container can name a predecessor
+    /// that is not a block of that program at all (the report's indices were
+    /// 8197 and 70368744178186 = 0x4000_0000_020A, a small id with high bits
+    /// set). Indexing `self.block` with one of those panicked instead of failing
+    /// the shader, so the whole preload died at file 27 of 34 before the game
+    /// opened. The predecessors are checked here and an inconsistent program is
+    /// refused like any other malformed one, which leaves the rest of the
+    /// preload running.
+    fn edge(&mut self, from: usize, to: usize) -> Result<usize, Stop> {
+        let target = self.block[to]
+            .ok_or(Stop::Fail(ShaderError::Malformed("a branch names a block that is not in this program")))?;
+        let mut preds = 0usize;
+        for &q in &self.x.p.blocks[to].preds {
+            let Some(slot) = self.block.get(q) else {
+                return Err(Stop::Fail(ShaderError::Malformed(
+                    "a block names a predecessor that is not in this program",
+                )));
+            };
+            if slot.is_some() {
+                preds += 1;
+            }
+        }
         // Back edges stay as they are: the exiting block is the latch.
         if preds < 2 || self.rpo[to] <= self.rpo[from] {
-            return target;
+            return Ok(target);
         }
         let e = self.s.m.new_block();
         self.s.m.terminate(e, Term::Br(target));
         self.edges.insert((from, to), e);
-        e
+        Ok(e)
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
