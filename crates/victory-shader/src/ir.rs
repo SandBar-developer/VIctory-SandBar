@@ -240,7 +240,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             });
         }
     }
-    link(&mut blocks);
+    link_checked(&mut blocks)?;
     if !blocks[0].preds.is_empty() {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -1213,6 +1213,22 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     }
     post.reverse();
     post
+}
+
+/// [`link`], refusing a program whose exits name a block that is not in it.
+///
+/// [`link`] indexes `blocks` with every successor of every exit, so a container that
+/// names one outside the program panicked there - the same family as #57, one stage
+/// earlier: before any lowering, during the parse. [`build`] uses this; the transforms
+/// (`without_early_outs`, `without_skips`, `split_irreducible`, `thread_edges`) keep the
+/// infallible one, since they make their exits out of blocks they already have.
+fn link_checked(blocks: &mut [Block]) -> Result<(), ShaderError> {
+    let n = blocks.len();
+    if blocks.iter().flat_map(|b| b.exit.successors()).any(|s| s >= n) {
+        return Err(ShaderError::Malformed("an exit names a block that is not in this program"));
+    }
+    link(blocks);
+    Ok(())
 }
 
 /// Recomputes every block's predecessors from the exits.
