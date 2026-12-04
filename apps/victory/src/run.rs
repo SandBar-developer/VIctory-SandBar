@@ -484,14 +484,45 @@ pub fn run(
         if upscaler.is_some() && render_1080p {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
+        // A wide output renders a scene the title's heaps must hold. With an
+        // upscaler that renders smaller than the stock 2560x1440 (DLSS
+        // Performance is 1720x720) it fits. With none, or with DLAA (which
+        // renders at the output's size), a 3440x1440 scene is 1.34 times the
+        // stock one and the title stops in its scene allocator before the
+        // first frame (measured 2026-12-02, `int3` at +0x2473e88). Stay at
+        // 2560x1440 there, with a line, rather than start into that.
+        if native_1440p::wide() {
+            let (asked_width, asked_height) = native_1440p::size();
+            let (scene_width, scene_height) = upscaler.map_or((asked_width, asked_height), |mode| {
+                let [width, height] = mode.render_size([asked_width, asked_height]);
+                (width, height)
+            });
+            if u64::from(scene_width) * u64::from(scene_height) > 2560 * 1440 {
+                println!(
+                    "display        {asked_width}x{asked_height} needs a {scene_width}x{scene_height} scene, more than the title's heaps hold; staying at 2560x1440 (use DLSS Performance or a smaller VICTORY_NATIVE_SIZE)"
+                );
+                native_1440p::force_stock();
+            }
+        }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
             .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
-        // (`dxgi::display_size`), as on Series S: the output is 1440p from the
-        // title's own settings (`native_1440p::prepare`).
+        // at 2560x1440 (`dxgi::display_size`), as this path has done: the
+        // output is 1440p from the title's own settings (`native_1440p::prepare`).
+        //
+        // A wider output is different: the title sizes its own window and its
+        // UI targets from the display mode it is told, so a 3440x1440 setting
+        // with a 3840x2160 display left the picture 2560 columns wide (the
+        // seam at 74.4%). A value already set is overridden on purpose here:
+        // the mode has to be the output's, or the window and the targets
+        // disagree with it.
+        let (display_width, display_height) = (native_1440p::width(), native_1440p::height());
         // SAFETY: nothing else runs yet; the title reads this later.
         unsafe {
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
+            if native_1440p::wide() {
+                std::env::set_var("VICTORY_DISPLAY_MODE", format!("{display_width}x{display_height}"));
+            }
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
