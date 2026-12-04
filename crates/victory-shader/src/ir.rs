@@ -1964,6 +1964,33 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// A block with nothing in it but its exit: enough for [`link_checked`], which
+    /// only reads exits.
+    fn exit_block(offset: usize, exit: Exit) -> Block {
+        Block { offset, preds: Vec::new(), phis: Vec::new(), insts: Vec::new(), exit }
+    }
+
+    #[test]
+    fn an_exit_that_names_a_block_outside_the_program_is_refused() {
+        // #57's sibling one stage earlier: 2 is past the end of a program of two.
+        let mut blocks = vec![exit_block(0, Exit::Jump(2)), exit_block(4, Exit::End)];
+        let refused = link_checked(&mut blocks).expect_err("a jump past the last block");
+        assert!(matches!(refused, ShaderError::Malformed(_)), "{refused:?}");
+        // And the same for the second successor of a branch.
+        let mut blocks = vec![
+            exit_block(0, Exit::Branch { taken: 1, not_taken: 9 }),
+            exit_block(4, Exit::End),
+        ];
+        assert!(link_checked(&mut blocks).is_err(), "a branch to 9 of 2");
+    }
+
+    #[test]
+    fn an_exit_that_names_a_block_of_the_program_links_it() {
+        let mut blocks = vec![exit_block(0, Exit::Jump(1)), exit_block(4, Exit::End)];
+        assert!(link_checked(&mut blocks).is_ok());
+        assert_eq!(blocks[1].preds, vec![0], "the jump is block 1's predecessor");
+    }
+
     /// [`members`] gives what a test of every place gives, in the same order:
     /// for no register, every one, and random sets of a few to many.
     #[test]
