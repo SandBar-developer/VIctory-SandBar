@@ -1127,20 +1127,24 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     if declined.exists() || !std::io::stdin().is_terminal() {
         return false;
     }
-    println!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
-    println!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
-    println!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
-    println!("this game. On, it is downloaded now and loaded by victory.exe at every start with DLSS frame");
-    println!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
-    println!("frame generation (2x) on this card.");
-    print!("Turn MFG Unlocker on? [y/N] ");
-    let _ = std::io::stdout().flush();
+    // The question and the lines with it go to stderr: the caller's prompt is
+    // read from stdin, which is a terminal here, but stdout may be a pipe
+    // (the launcher's preload window, say), where Rust block-buffers it and
+    // the prompt does not show until the answer's line is read — after the
+    // user has already pressed a key. stderr is not buffered that way.
+    eprintln!("This card ({card}) runs DLSS, but NVIDIA's DLSS frame generation only on RTX 40 and later.");
+    eprintln!("MFG Unlocker, someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT licence, about 5 MB),");
+    eprintln!("unlocks it on RTX 20 and 30 cards. NVIDIA does not support that, and it was not tested with");
+    eprintln!("this game. On, it is downloaded now and loaded by victory.exe at every start with DLSS frame");
+    eprintln!("generation on or ready; F1, MFG UNLOCKER turns it off again. Off, the game uses AMD's FSR 3");
+    eprintln!("frame generation (2x) on this card.");
+    eprint!("Turn MFG Unlocker on? [y/N] ");
     let mut answer = String::new();
     let _ = std::io::stdin().read_line(&mut answer);
     let _ = std::fs::create_dir_all(&to);
     if !answer.trim().to_ascii_lowercase().starts_with('y') {
         let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
-        println!("Left off. F1, MFG UNLOCKER turns it on later.");
+        eprintln!("Left off. F1, MFG UNLOCKER turns it on later.");
         return false;
     }
     let mut text = std::fs::read_to_string(menu_file).unwrap_or_default();
