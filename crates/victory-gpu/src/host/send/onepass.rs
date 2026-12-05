@@ -12,10 +12,14 @@ static ONE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static SAID_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 const EVERY: u64 = 600;
+/// Cap the speculative 1-pass upload window so a single huge world-load
+/// submission (e.g. hundreds of MiB) cannot poison `SIZES` into allocating
+/// gigabyte-scale D3D12 upload heaps and exhausting shared GPU memory.
+const MAX_WINDOW: u64 = 64 << 20;
 
 fn window_size(sizes: &[u64]) -> Option<u64> {
     let most = sizes.iter().copied().max().unwrap_or(0);
-    (most > 0).then(|| most + most / 4 + (4 << 20))
+    (most > 0).then(|| (most + most / 4 + (4 << 20)).min(MAX_WINDOW))
 }
 
 fn old_used<'a>(dirty: impl Iterator<Item = &'a [(usize, usize)]>) -> u64 {
@@ -578,8 +582,9 @@ mod tests {
     fn the_window_is_sized_by_the_last_takes() {
         assert_eq!(window_size(&[0; 8]), None);
         assert_eq!(
-            window_size(&[100 << 20, 0, 40 << 20]),
-            Some((125 << 20) + (4 << 20))
+            window_size(&[16 << 20, 0, 8 << 20]),
+            Some((20 << 20) + (4 << 20))
         );
+        assert_eq!(window_size(&[800 << 20, 0, 40 << 20]), Some(MAX_WINDOW));
     }
 }
