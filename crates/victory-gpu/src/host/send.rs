@@ -22,6 +22,8 @@
 use super::*;
 use crate::shadow::Shadow;
 
+mod onepass;
+
 pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
@@ -610,6 +612,13 @@ struct Copy {
     runs_start: usize,
     runs_len: usize,
     pairs: (u64, u32),
+    extra: (u32, u32),
+}
+
+impl Copy {
+    fn has_pairs(&self) -> bool {
+        self.pairs.1 > 0 || self.extra.1 > 0
+    }
 }
 
 const MAX_SPARE_PLANS: usize = 4;
@@ -627,6 +636,7 @@ static SPARE_PLANS: Mutex<Vec<(Vec<Copy>, Vec<(usize, u64, usize)>)>> = Mutex::n
 struct PlanBuffers {
     copies: Vec<Copy>,
     runs: Vec<(usize, u64, usize)>,
+    extra: Vec<(u64, u32)>,
 }
 
 impl PlanBuffers {
@@ -638,7 +648,7 @@ impl PlanBuffers {
             .unwrap_or_default();
         copies.clear();
         runs.clear();
-        Self { copies, runs }
+        Self { copies, runs, extra: Vec::new() }
     }
 
     #[inline]
@@ -906,7 +916,7 @@ fn plan_dirty_ranges<'a>(
         }
         let runs_len = plan.runs.len() - runs_start;
         total_pair_words += words as u64;
-        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, words as u32) });
+        plan.copies.push(Copy { runs_start, runs_len, pairs: (at, words as u32), extra: (0, 0) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     PlanSummary {
@@ -917,7 +927,18 @@ fn plan_dirty_ranges<'a>(
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
+pub(super) fn onepass_open(host: &Host) {
+    onepass::open(host);
+}
+
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+    match crate::shadow::onepass::mode() {
+        crate::shadow::onepass::Mode::Off => take_two(host, dirty),
+        mode => onepass::take(host, dirty, mode),
+    }
+}
+
+fn take_two(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     let mut scratch = TakeScratchGuard::take();
@@ -1055,7 +1076,7 @@ impl Own {
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy_runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.has_pairs() {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -1064,7 +1085,7 @@ impl Own {
             let hashed = shadow.card_has_before();
             if let Some(was) = state
                 && hashed
-                && (!copy_runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy_runs.is_empty() || copy.has_pairs())
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -1075,22 +1096,24 @@ impl Own {
                 crate::barstat::rb(list, first);
             }
             if let Some(pass) = pass(host)
-                && self.plan.copies.iter().any(|c| c.pairs.1 > 0)
+                && self.plan.copies.iter().any(Copy::has_pairs)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
-                for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.pairs.1 > 0) {
+                for ((shadow, _), copy) in dirty.iter().zip(&self.plan.copies).filter(|(_, c)| c.has_pairs()) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-                    let (at, words) = copy.pairs;
-                    let mut done = 0;
-                    while done < words {
-                        let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(n.div_ceil(64), 1, 1);
-                        done += n;
+                    let (first, more) = (copy.extra.0 as usize, copy.extra.1 as usize);
+                    for &(at, words) in std::iter::once(&copy.pairs).chain(&self.plan.extra[first..first + more]) {
+                        let mut done = 0;
+                        while done < words {
+                            let n = (words - done).min(MOST);
+                            let constants = [at as u32 + done * 8, n];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(n.div_ceil(64), 1, 1);
+                            done += n;
+                        }
                     }
                 }
             }
