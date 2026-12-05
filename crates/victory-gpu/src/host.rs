@@ -10742,6 +10742,7 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         next("submit: refreshes ahead of writes");
+        send::onepass_open(self);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
