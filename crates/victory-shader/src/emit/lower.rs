@@ -2649,10 +2649,12 @@ impl<'a> Lower<'a> {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
             }
+            // A predecessor that is not a block of this program is skipped here as in
+            // `edge` (#57): the shader is refused there, when a branch is emitted.
             let header = p.blocks[b]
                 .preds
                 .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+                .any(|&q| self.is_made(q) && self.rpo[b] <= self.rpo[q]);
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
@@ -2686,7 +2688,7 @@ impl<'a> Lower<'a> {
                 .preds
                 .iter()
                 .copied()
-                .filter(|&q| self.block[q].is_some())
+                .filter(|&q| self.is_made(q))
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             if self.rq.by_header.contains_key(&b) {
@@ -9217,7 +9219,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let mut incoming = Vec::new();
         for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
+            if !self.is_made(q) {
                 continue;
             }
             let tail = self.tail[q].ok_or(WHY)?;
@@ -9306,7 +9308,7 @@ impl<'a> Lower<'a> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
         for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
+            if !self.is_made(q) {
                 continue;
             }
             match arg {
@@ -9340,7 +9342,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let mut incoming = Vec::new();
         for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
+            if !self.is_made(q) {
                 continue;
             }
             let tail = self.tail[q].ok_or(WHY)?;
@@ -9483,7 +9485,7 @@ impl<'a> Lower<'a> {
                     self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
                 let mut incoming = Vec::new();
                 for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
-                    if self.block[q].is_none() {
+                    if !self.is_made(q) {
                         continue;
                     }
                     let tail =
@@ -14946,7 +14948,7 @@ impl<'a> Lower<'a> {
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
-                let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
+                let (t, f) = (self.edge(b, taken)?, self.edge(b, not_taken)?);
                 for (to, via) in [(taken, t), (not_taken, f)] {
                     if !back(self, to) {
                         // From an edge block, or from here.
@@ -15189,21 +15191,49 @@ impl<'a> Lower<'a> {
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
-    fn edge(&mut self, from: usize, to: usize) -> usize {
-        let target = self.block[to].expect("reachable");
-        let preds = self.x.p.blocks[to]
-            .preds
-            .iter()
-            .filter(|&&q| self.block[q].is_some())
-            .count();
+    ///
+    /// #57: a program arriving from the title's container can name a predecessor
+    /// that is not a block of that program at all (the report's indices were
+    /// 8197 and 70368744178186 = 0x4000_0000_020A, a small id with high bits
+    /// set). Indexing `self.block` with one of those panicked instead of failing
+    /// the shader, so the whole preload died at file 27 of 34 before the game
+    /// opened. The predecessors are checked here and an inconsistent program is
+    /// refused like any other malformed one, which leaves the rest of the
+    /// preload running.
+    /// Whether `q` names a block of this program whose host block is made.
+    ///
+    /// A program arriving from the title's container can name a predecessor that is
+    /// not a block of it at all (#57: 8197 and 70368744178186 = 0x4000_0000_020A, a
+    /// small id with high bits set), and every walk over predecessors has to survive
+    /// that: indexing `self.block` with one of those panicked in six places, and
+    /// during preload that killed the run rather than the shader. The shader itself
+    /// is refused where a branch is emitted, in `edge`.
+    fn is_made(&self, q: usize) -> bool {
+        self.block.get(q).is_some_and(Option::is_some)
+    }
+
+    fn edge(&mut self, from: usize, to: usize) -> Result<usize, Stop> {
+        let target = self.block[to]
+            .ok_or(Stop::Fail(ShaderError::Malformed("a branch names a block that is not in this program")))?;
+        let mut preds = 0usize;
+        for &q in &self.x.p.blocks[to].preds {
+            let Some(slot) = self.block.get(q) else {
+                return Err(Stop::Fail(ShaderError::Malformed(
+                    "a block names a predecessor that is not in this program",
+                )));
+            };
+            if slot.is_some() {
+                preds += 1;
+            }
+        }
         // Back edges stay as they are: the exiting block is the latch.
         if preds < 2 || self.rpo[to] <= self.rpo[from] {
-            return target;
+            return Ok(target);
         }
         let e = self.s.m.new_block();
         self.s.m.terminate(e, Term::Br(target));
         self.edges.insert((from, to), e);
-        e
+        Ok(e)
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
