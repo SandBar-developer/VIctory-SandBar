@@ -1878,7 +1878,7 @@ impl Menu {
             return;
         }
         let off = matches!(self.values[dlss].as_str(), "" | "off");
-        if changed == DLSS {
+        if changed == DLSS || changed == CONSOLE {
             let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
             size.clone_into(&mut self.values[res]);
         } else if changed == S_RES
@@ -3273,6 +3273,12 @@ mod tests {
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
         menu.change(dlss, -1);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("360", "ultraperformance"));
+        // Returning to Series S keeps the Quality mode picked on Series X.
+        "series-x".clone_into(&mut menu.values[console]);
+        "quality".clone_into(&mut menu.values[dlss]);
+        menu.change(console, 1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "quality"));
+        "ultraperformance".clone_into(&mut menu.values[dlss]);
         // Series X keeps DLAA; picked there, it is 720 at quality once the console is Series S
         "series-x".clone_into(&mut menu.values[console]);
         menu.change(dlss, 1);
