@@ -860,18 +860,11 @@ fn free_ranges(top: u64, need: u64, floor: u64) -> Vec<(u64, u64)> {
 /// Where the free range that ends at `target` begins (on the granularity),
 /// if the address right below `target` is free.
 fn free_right_below(target: u64) -> Option<u64> {
-    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    if target < GRANULE {
-        return None;
-    }
-    // SAFETY: plain data the query fills in.
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a query of our own process's address space.
-    if unsafe { VirtualQuery((target - 1) as *const _, &mut m, std::mem::size_of_val(&m)) } == 0 || m.State != MEM_FREE {
-        return None;
-    }
-    let start = (m.BaseAddress as u64).next_multiple_of(GRANULE);
-    (start < target).then_some(start)
+    // (Found walking up: a query of the page below `target` answers with that page as the base,
+    // not with where the free range begins, so the range was never held; 2026-12-08.)
+    let (start, end) = free_ranges(target, u64::MAX, u64::MAX).into_iter().last()?;
+    let start = start.next_multiple_of(GRANULE);
+    (end >= target && start < target).then_some(start)
 }
 
 fn hold_at(at: u64, len: u64) -> u64 {
@@ -1268,7 +1261,29 @@ pub fn lead_in_place() -> bool {
         }
     }
     let_go_of_the_room_before();
-    let made = cached_heap(&host.device, lead);
+    let mut made = cached_heap(&host.device, lead);
+    // Landed elsewhere (a free range the holds above did not see): that place is held and the
+    // heap made again, a few times (2026-12-08: both tries of a run landed at one lower address).
+    let mut again = 0;
+    while let Ok((_, buffer, at)) = &made
+        && *at != target
+        && again < 8
+    {
+        let landed = *at;
+        // SAFETY: mapped when made; the heap goes with the buffer.
+        unsafe { buffer.Unmap(0, None) };
+        made = Err(windows::core::Error::empty());
+        let end = if landed < target { (landed + lead).min(target) } else { landed + lead };
+        let from = landed / GRANULE * GRANULE;
+        let hold = hold_at(from, end.next_multiple_of(GRANULE).min(if landed < target { target } else { u64::MAX }) - from);
+        if hold == 0 {
+            tracing::warn!(at = format_args!("{landed:#x}"), "card pools: the place the lead's heap landed could not be held; not made again");
+            break;
+        }
+        fillers.push(hold);
+        again += 1;
+        made = cached_heap(&host.device, lead);
+    }
     let held = fillers.len();
     for hold in fillers {
         // SAFETY: our own reservation.
@@ -1283,6 +1298,7 @@ pub fn lead_in_place() -> bool {
                 at = format_args!("{at:#x}"),
                 lead = format_args!("{lead:#x}"),
                 held,
+                again,
                 "card pools: the lead in place: a heap of the PC's memory cached for the CPU at the lead's address; the card reads it there, no copy (VICTORY_POOL_LEAD_IN_PLACE)"
             );
             true

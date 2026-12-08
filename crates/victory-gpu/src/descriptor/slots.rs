@@ -43,10 +43,56 @@ fn plain() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOTS_BITMAP").is_none_or(|v| v != "1"))
 }
 
+/// `VICTORY_SLOT_STATS=1` (off by default): what the plain scan costs, with the frame-rate line.
+/// Asked 2026-12-08, when a faster scan (#51) changed nothing measurable in the spin scene.
+fn stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: allocations, slots asked for, flags looked at, nanoseconds, refusals.
+static STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// For the frame-rate line, over `frames` frames.
+pub(crate) fn line(frames: f64) {
+    if !stats() {
+        return;
+    }
+    let [allocs, slots, looked, ns, refused] = [0, 1, 2, 3, 4].map(|i| STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    tracing::info!(
+        "descriptor slots per frame (VICTORY_SLOT_STATS): {:.0} allocations of {:.1} slots each, {:.1} flags looked at each          ({:.0} a frame), {:.3} ms a frame in the scan, {:.1} refused",
+        allocs / frames,
+        slots / allocs.max(1.0),
+        looked / allocs.max(1.0),
+        looked / frames,
+        ns / 1e6 / frames,
+        refused / frames
+    );
+}
+
 impl DynamicSlots {
     /// The pre-#704 next-fit scan over one flag per slot.
     fn plain_alloc(&mut self, n: u32) -> Option<u32> {
-        let taken = self.plain.as_mut()?;
+        if !stats() {
+            return self.plain_scan(n).0;
+        }
+        let began = std::time::Instant::now();
+        let (found, looked) = self.plain_scan(n);
+        let add = |i: usize, v: u64| {
+            STATS[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed);
+        };
+        add(0, 1);
+        add(1, u64::from(n));
+        add(2, looked);
+        add(3, began.elapsed().as_nanos() as u64);
+        add(4, u64::from(found.is_none()));
+        found
+    }
+
+    /// [`Self::plain_alloc`]'s scan, and the flags it looked at.
+    fn plain_scan(&mut self, n: u32) -> (Option<u32>, u64) {
+        let mut looked = 0u64;
+        let Some(taken) = self.plain.as_mut() else { return (None, 0) };
         let end = taken.len();
         let enough = n > 0 && self.free >= n && n < self.too_long;
         let n = n as usize;
@@ -61,6 +107,7 @@ impl DynamicSlots {
                 run = 0;
             }
             last = at;
+            looked += 1;
             run = if taken[at] { 0 } else { run + 1 };
             if run == n {
                 found = Some(at + 1 - n);
@@ -71,12 +118,12 @@ impl DynamicSlots {
             if enough {
                 self.too_long = self.too_long.min(n as u32);
             }
-            return None;
+            return (None, looked);
         };
         taken[first..first + n].fill(true);
         self.free -= n as u32;
         self.cursor = ((first + n) % end) as u32;
-        Some(first as u32)
+        (Some(first as u32), looked)
     }
 
     /// The pre-#704 release: flags cleared, the freed count given back.
