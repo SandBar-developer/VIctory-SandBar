@@ -1075,6 +1075,66 @@ mod tests {
         assert!(read > 0, "no mutated part was read at all");
     }
 
+    /// The passes after `build` that need a `NativeProgram`: `io::raise` and `resource::track`.
+    ///
+    /// This is where the chain of fuzzed parsers ends - the container, `build` and `structure` are
+    /// covered elsewhere - and it is worth having, because a mutated program reaching these with a
+    /// layout that does not match it is the same shape of accident as #57.
+    #[test]
+    fn mutated_programs_handed_to_the_io_and_resource_passes_never_panic() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+            }
+        }
+        let fixture = xbch(&fssm(&[(HwStage::Ls, &VS_CODE)]));
+        let part = part(&[(KIND_NATIVE, &fixture)]);
+        let native = native_programs(&part)
+            .expect("the fixture this module builds is readable")
+            .remove(0);
+        const ENDPGM: u32 = 0xBF81_0000;
+        let seeds: [&[u32]; 2] = [&[ENDPGM], &[0xBF88_0000 | 1, ENDPGM, ENDPGM]];
+        let mut rng = Rng(0x0BAD_F00D_1234_0001);
+        let mut built = 0usize;
+        for round in 0..2_000 {
+            let mut words: Vec<u32> = seeds[round % seeds.len()].to_vec();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(words.len());
+                        words[at] ^= 1 << rng.below(32);
+                    }
+                    1 => {
+                        let at = rng.below(words.len());
+                        words[at] = rng.next() as u32;
+                    }
+                    _ => {
+                        let at = rng.below(words.len() + 1);
+                        words.insert(at, rng.next() as u32);
+                    }
+                }
+            }
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let Ok(program) = crate::ir::build(&code, native.wave64, native.vgprs) else {
+                continue;
+            };
+            built += 1;
+            // Neither of these is expected to succeed with a layout that was made for another
+            // program; being answered is all that is asked of them.
+            let _ = crate::io::raise(&program, &native);
+            let structured = crate::structure::structure(&program).ok();
+            let _ = crate::resource::track(&program, &native.layout, native.stage, structured.as_ref());
+        }
+        assert!(built > 0, "no mutated program built, so the passes were never reached");
+    }
+
     fn slot(stage: HwStage) -> usize {
         SLOTS.iter().find(|s| s.0 == stage).unwrap().1
     }
