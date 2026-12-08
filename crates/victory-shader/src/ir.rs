@@ -1986,6 +1986,59 @@ mod tests {
         assert_eq!(members(&all).count(), REGS);
     }
 
+    /// A valid program with its exits and predecessors pointed at random places, including outside
+    /// the program, handed to `structure`: refused or read, never a panic.
+    ///
+    /// This is the in-memory twin of the byte-level fuzz above. The byte-level one cannot reach a
+    /// `Program` whose fields are simply wrong - it always goes through `build`, which is the point
+    /// of #69 - so this builds one and then breaks it, which is the case `structure_wide_host`'s
+    /// check exists for (see #87, where an outside exit index panicked `reverse_postorder`).
+    #[test]
+    fn a_program_with_broken_exits_and_preds_is_refused_or_read_never_a_panic() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+            }
+        }
+        let mut rng = Rng(0xFEED_FACE_1234_0001);
+        let mut refused = 0usize;
+        let mut read = 0usize;
+        for _ in 0..2_000 {
+            // A program that builds, then one of its exits or predecessor lists spoiled.
+            let mut p = build_words(&[S_ENDPGM], false);
+            let n = p.blocks.len();
+            match rng.below(3) {
+                0 => {
+                    let b = rng.below(n);
+                    let t = if rng.below(2) == 0 { n + rng.below(50) } else { rng.below(n) };
+                    p.blocks[b].exit = Exit::Jump(t);
+                }
+                1 => {
+                    let b = rng.below(n);
+                    let t = if rng.below(2) == 0 { n + rng.below(50) } else { rng.below(n) };
+                    p.blocks[b].exit = Exit::Branch { taken: t, not_taken: rng.below(n.max(1)) };
+                }
+                _ => {
+                    let b = rng.below(n);
+                    p.blocks[b].preds = vec![rng.below(n + 20); 1 + rng.below(3)];
+                }
+            }
+            match crate::structure::structure(&p) {
+                Ok(_) => read += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        // Both halves are reached: the spread is not all refused at the first check, nor all read.
+        assert!(refused > 0, "nothing was refused");
+        assert!(read > 0, "nothing was read");
+    }
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
