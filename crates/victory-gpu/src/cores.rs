@@ -181,12 +181,10 @@ fn split_from(sets: &[(u32, u8, u8, u8)], caches: &[(usize, u32)], least: usize)
 /// whole process on one half (`VICTORY_CACHE_CORES=1`) left the title short
 /// of processors; this leaves it all of them.
 fn keep_translators_off_the_cache(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     let Some(rest) = thin_rest() else {
         return;
     };
-    // SAFETY: our own thread and a list of the system's own set ids.
-    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
+    if !select_here(rest) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "a translator could not be kept off the cache half");
     }
 }
@@ -359,8 +357,8 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION,
-        THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let Some((_, rest)) = placed() else { return };
@@ -376,7 +374,11 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             let thread = if entry.th32OwnerProcessID == own {
-                OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, entry.th32ThreadID)
+                OpenThread(
+                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                )
             } else {
                 std::ptr::null_mut()
             };
@@ -387,7 +389,7 @@ fn keep_runtime_compiles_off_the_frames_cores() {
                     let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
                     LocalFree(name.cast());
                     if text.starts_with("D3D") && text.to_lowercase().contains("background") {
-                        moved += usize::from(SetThreadSelectedCpuSets(thread, rest.as_ptr(), rest.len() as u32) != 0);
+                        moved += usize::from(select(thread as usize, rest));
                     }
                 }
                 CloseHandle(thread);
@@ -411,7 +413,7 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 /// the slower cores, else where it is) and placed again when that changes ([`sweep_background`]); on the half the
 /// process was not put on where it was ([`place_process`]). Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     let Some((_, rest)) = placed() else {
         // SAFETY: plain query of the calling thread.
         let id = unsafe { GetCurrentThreadId() };
@@ -422,16 +424,13 @@ pub(crate) fn keep_off_the_frames_cores(what: &str) {
         drop(asked);
         let set = background_now();
         if set != 0 {
-            let ids = Machine::here().ids(set);
-            // SAFETY: our own thread and a list of the system's own set ids.
-            if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } == 0 {
+            if !select_here(&Machine::here().ids(set)) {
                 tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be put on the background set");
             }
         }
         return;
     };
-    // SAFETY: our own thread and a list of the system's own set ids.
-    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
+    if !select_here(rest) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
     }
 }
@@ -456,7 +455,6 @@ fn long_from() -> Option<u8> {
 /// Keeps the calling thread on those cores (`hold`), or puts it back where
 /// [`keep_off_the_frames_cores`] had it.
 pub(crate) fn hold_on_fast_cores(hold: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     static FAST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     let fast = FAST.get_or_init(|| {
         let from = long_from().unwrap_or(0);
@@ -471,14 +469,13 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
         return;
     }
     let back = placed().map(|h| &h.1);
-    let (list, n) = match (hold, back) {
-        (true, _) => (fast.as_ptr(), fast.len() as u32),
-        (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
-        (false, None) => (std::ptr::null(), 0),
+    let list: &[u32] = match (hold, back) {
+        (true, _) => fast,
+        (false, Some(rest)) => rest,
+        // (None clears the selection.)
+        (false, None) => &[],
     };
-    // SAFETY: our own thread and a list of the system's own set ids (or none,
-    // which clears the selection).
-    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), list, n) } == 0 {
+    if !select_here(list) {
         tracing::warn!(hold, error = %std::io::Error::last_os_error(), "the pipeline worker's processors could not be set");
     }
 }
@@ -505,8 +502,7 @@ fn stage() -> u32 {
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };
     select_fast_cores(what, 1);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
@@ -523,9 +519,7 @@ pub(crate) fn keep_submit_core(what: &str) {
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
     let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
     if id != 0 {
-        let ids = [id];
-        // SAFETY: our own thread and a valid system CPU set id.
-        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+        if select_here(&[id]) {
             tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
@@ -619,7 +613,6 @@ fn fast_cores() -> &'static (Vec<u32>, usize) {
 }
 
 fn select_fast_cores(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     if stage() < from {
         return;
     }
@@ -628,9 +621,7 @@ fn select_fast_cores(what: &str, from: u32) {
     if fast.is_empty() {
         return;
     }
-    // SAFETY: our own thread and a list of the system's own set ids.
-    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
-    if ok == 0 {
+    if !select_here(fast) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
@@ -1390,18 +1381,77 @@ fn target(role: Role, decided: &Placement) -> Option<Vec<u32>> {
     (bits != 0).then(|| Machine::here().ids(bits))
 }
 
+/// Puts the thread `handle` (one of ours, or the calling one's pseudo handle)
+/// on the sets `sets`, or lets it go (none). Under Wine by its affinity mask
+/// ([`by_affinity`]).
 fn select(handle: usize, sets: &[u32]) -> bool {
-    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+    use windows_sys::Win32::System::Threading::{SetThreadAffinityMask, SetThreadSelectedCpuSets};
+    if by_affinity() {
+        // SAFETY: as below; a mask inside the process's.
+        return unsafe { SetThreadAffinityMask(handle as *mut std::ffi::c_void, affinity_of(sets)) } != 0;
+    }
     let (ids, count) = if sets.is_empty() { (std::ptr::null(), 0) } else { (sets.as_ptr(), sets.len() as u32) };
     // SAFETY: a thread of ours, opened for this; a list of the system's own
     // set ids, or none (the selection cleared).
     unsafe { SetThreadSelectedCpuSets(handle as *mut std::ffi::c_void, ids, count) != 0 }
 }
 
+/// [`select`] for the calling thread.
+fn select_here(sets: &[u32]) -> bool {
+    // SAFETY: the calling thread's pseudo handle, valid in it.
+    select(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() } as usize, sets)
+}
+
+/// Under Wine the CPU set calls do nothing and say they did: kernelbase's
+/// `SetThreadSelectedCpuSets` and `SetProcessDefaultCpuSets` are stubs. None
+/// of this file's placing of our threads took there: the submitting thread,
+/// which a frame waits for, ran wherever the host's scheduler put it, a slow
+/// core or one of the title's busy ones, while the title's threads, which
+/// `victory-hle` places with `SetThreadGroupAffinity`, held where they were
+/// put (off the submitting thread's core, onto the rest). A thread's affinity
+/// mask, which Wine hands on to the host, takes the sets' place there: the
+/// same places, held. `VICTORY_WINE_AFFINITY=0`: the sets as on Windows (that
+/// is, nothing).
+fn by_affinity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::window::on_wine() && std::env::var_os("VICTORY_WINE_AFFINITY").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!(
+                "under Wine our threads are placed by their affinity masks: its CPU set calls do nothing \
+                 (VICTORY_WINE_AFFINITY=0: not)"
+            );
+        }
+        on
+    })
+}
+
+/// The affinity mask of the logical processors of the sets `sets`, inside the
+/// process's mask; the process's mask for none (or none of them inside it).
+fn affinity_of(sets: &[u32]) -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    static LPS: std::sync::OnceLock<(Vec<(u32, u8)>, usize)> = std::sync::OnceLock::new();
+    let (lps, process) = LPS.get_or_init(|| {
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: plain query of our own process.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+            process = usize::MAX;
+        }
+        (cpu_set_records().iter().map(|r| (r.id, r.lp)).collect(), process)
+    });
+    let mask = lps
+        .iter()
+        .filter(|(id, lp)| *lp < 64 && sets.contains(id))
+        .fold(0usize, |m, (_, lp)| m | 1usize << lp)
+        & *process;
+    if mask == 0 { *process } else { mask }
+}
+
 /// The calling thread, one of ours, is placed by [`decide`] from now on.
 fn remember(role: Role, what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenThread, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
     };
     #[cfg(feature = "diagnostics")]
     {
@@ -1416,7 +1466,11 @@ fn remember(role: Role, what: &str) {
     }
     // SAFETY: this thread of our own process; the handle is kept for the run.
     let handle = unsafe {
-        OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId())
+        OpenThread(
+            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION,
+            0,
+            GetCurrentThreadId(),
+        )
     } as usize;
     if handle == 0 {
         return;
@@ -1530,8 +1584,8 @@ fn sweep_background(applied: &mut std::collections::HashMap<u32, u64>) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
-        THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentProcessId, GetThreadDescription, OpenThread, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
     };
     let set = background_now();
     let ids = Machine::here().ids(set);
@@ -1550,7 +1604,8 @@ fn sweep_background(applied: &mut std::collections::HashMap<u32, u64>) {
         while more {
             let id = entry.th32ThreadID;
             if entry.th32OwnerProcessID == own && applied.get(&id) != Some(&set) {
-                let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, id);
+                let rights = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION;
+                let thread = OpenThread(rights, 0, id);
                 if !thread.is_null() {
                     let mut wanted = asked.contains(&id);
                     if !wanted {
