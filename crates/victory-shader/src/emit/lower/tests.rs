@@ -381,7 +381,6 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
 /// Ignored rather than removed: it is the reproduction, and it becomes an ordinary test once the
 /// exits are checked before anything walks them.
 #[test]
-#[ignore = "reproduces a panic: ir::reverse_postorder indexes seen[s] with an outside successor"]
 fn a_program_whose_exit_names_a_block_outside_it_is_refused_not_a_panic() {
     let words = [0xBF81_0000u32];
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -404,29 +403,8 @@ fn a_program_whose_exit_names_a_block_outside_it_is_refused_not_a_panic() {
         "structure -> {:?}",
         st.as_ref().map(|_| "ok").map_err(|e| format!("{e:?}"))
     );
-    let Ok(st) = st else { return };
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st));
+    assert!(st.is_err(), "structure must refuse an exit that names a block outside the program");
     let io = io::raise(&p, &native);
-    let (Ok(res), Ok(io)) = (res, io) else { return };
-    let out = lower(&Parts {
-        native: &native,
-        p: &p,
-        st: &st,
-        io: &io,
-        res: &res,
-        inputs: vec![],
-        outputs: vec![],
-        prims: vec![],
-        mesh_stride: 0,
-    });
-    eprintln!(
-        "lower -> {:?}",
-        out.as_ref().map(|_| "ok").map_err(|e| format!("{e:?}"))
-    );
-    assert!(
-        out.is_err(),
-        "a branch to a block that is not in the program must be refused"
-    );
 }
 
 /// Lowers a compute program with the root parameters `layout` (in user

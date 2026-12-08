@@ -495,6 +495,21 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
+    // Every walk below uses a successor from an exit to index something the length of the block
+    // list (`reverse_postorder`'s `seen[s]`, `irreducible_edge`'s `index[s]`, and the dataflow
+    // graph's `incoming[s]` are three of them), so a program whose exit names a block outside it
+    // panicked in whichever walk it reached first - `index out of bounds: the len is 1 but the index
+    // is 9999` from `lower/tests.rs`'s reproduction. Refusing here is one check instead of six, and
+    // it is the same refusal `build` makes for programs that arrive through it.
+    for block in &program.blocks {
+        for s in block.exit.successors() {
+            if s >= program.blocks.len() {
+                return Err(ShaderError::Malformed(
+                    "an exit names a block that is not in this program",
+                ));
+            }
+        }
+    }
     structure_wide(program, &HashSet::new())
 }
 
