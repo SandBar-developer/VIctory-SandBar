@@ -993,6 +993,76 @@ mod tests {
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];
     const VGPRS: u32 = 28;
 
+    /// Random and mutated parts are refused or read, never a panic.
+    ///
+    /// `native_programs` is the second parser a container feeds: `XDAT` and `FSPX` payloads, the
+    /// offsets and sizes in them, and the code words each names. A corrupt one of those reaches
+    /// this with the same licence #57 needed, so it is walked the way `Container::parse` and
+    /// `ir::build` are.
+    ///
+    /// Two halves: bytes from nowhere (the parser's own bounds checks) and mutations of a part
+    /// this module's own helpers build (the checks after the first). The fixture is asserted
+    /// rather than skipped, because a `let ... else { return }` would let the second half vanish
+    /// quietly and the test go on passing while testing nothing - which is exactly what happened
+    /// the first time this was written.
+    ///
+    /// Deterministic: a fixed seed and no clock.
+    #[test]
+    fn random_and_mutated_parts_are_refused_or_read_never_a_panic() {
+        /// xorshift64*: a seeded spread without a dependency.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: usize) -> usize {
+                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+            }
+        }
+        let mut rng = Rng(0x1234_5678_9ABC_0001);
+        // From nowhere: whatever the parser does with a length it did not choose.
+        for _ in 0..1_000 {
+            let len = rng.below(600);
+            let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let _ = native_programs(&bytes);
+        }
+        // Mutations of a part this module's own helpers accept, so they land past the first check.
+        let fixture = xbch(&fssm(&[(HwStage::Ls, &VS_CODE)]));
+        let part = part(&[(KIND_NATIVE, &fixture)]);
+        assert!(
+            native_programs(&part).is_ok_and(|p| !p.is_empty()),
+            "the fixture this module builds is not readable"
+        );
+        let mut read = 0usize;
+        for _ in 0..1_000 {
+            let mut bytes = part.clone();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] ^= 1 << rng.below(8);
+                    }
+                    1 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] = rng.next() as u8;
+                    }
+                    _ => {
+                        let keep = rng.below(bytes.len());
+                        bytes.truncate(keep.max(1));
+                    }
+                }
+            }
+            if native_programs(&bytes).is_ok_and(|p| !p.is_empty()) {
+                read += 1;
+            }
+        }
+        // Only that the spread reaches the reader rather than being refused before it.
+        assert!(read > 0, "no mutated part was read at all");
+    }
+
     fn slot(stage: HwStage) -> usize {
         SLOTS.iter().find(|s| s.0 == stage).unwrap().1
     }
