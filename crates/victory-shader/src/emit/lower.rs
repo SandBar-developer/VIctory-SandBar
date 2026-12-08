@@ -15190,16 +15190,6 @@ impl<'a> Lower<'a> {
         a
     }
 
-    /// The DXIL block a branch from IR block `from` to `to` goes to.
-    ///
-    /// #57: a program arriving from the title's container can name a predecessor
-    /// that is not a block of that program at all (the report's indices were
-    /// 8197 and 70368744178186 = 0x4000_0000_020A, a small id with high bits
-    /// set). Indexing `self.block` with one of those panicked instead of failing
-    /// the shader, so the whole preload died at file 27 of 34 before the game
-    /// opened. The predecessors are checked here and an inconsistent program is
-    /// refused like any other malformed one, which leaves the rest of the
-    /// preload running.
     /// Whether `q` names a block of this program whose host block is made.
     ///
     /// A program arriving from the title's container can name a predecessor that is
@@ -15212,6 +15202,16 @@ impl<'a> Lower<'a> {
         self.block.get(q).is_some_and(Option::is_some)
     }
 
+    /// The DXIL block a branch from IR block `from` to `to` goes to.
+    ///
+    /// #57: a program arriving from the title's container can name a predecessor
+    /// that is not a block of that program at all (the report's indices were
+    /// 8197 and 70368744178186 = 0x4000_0000_020A, a small id with high bits
+    /// set). Indexing `self.block` with one of those panicked instead of failing
+    /// the shader, so the whole preload died at file 27 of 34 before the game
+    /// opened. The predecessors are checked here and an inconsistent program is
+    /// refused like any other malformed one, which leaves the rest of the
+    /// preload running.
     fn edge(&mut self, from: usize, to: usize) -> Result<usize, Stop> {
         let target = self.block[to]
             .ok_or(Stop::Fail(ShaderError::Malformed("a branch names a block that is not in this program")))?;
