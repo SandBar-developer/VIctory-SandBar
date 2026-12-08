@@ -1023,10 +1023,22 @@ mod tests {
             }
         }
         let mut rng = Rng(0x1234_5678_9ABC_0001);
-        // From nowhere: whatever the parser does with a length it did not choose.
-        for _ in 0..1_000 {
+        // From nowhere: whatever the parser does with a length it did not choose. Every fourth
+        // one carries the `FSPX` magic, because bytes from nowhere essentially never start with
+        // it and the `fspx_program` branch would otherwise go untouched by this test.
+        for i in 0..1_000 {
             let len = rng.below(600);
-            let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let mut bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            if i % 4 == 0 {
+                let magic = b"FSPX";
+                for (at, &b) in magic.iter().enumerate() {
+                    if at < bytes.len() {
+                        bytes[at] = b;
+                    } else {
+                        bytes.push(b);
+                    }
+                }
+            }
             let _ = native_programs(&bytes);
         }
         // Mutations of a part this module's own helpers accept, so they land past the first check.
