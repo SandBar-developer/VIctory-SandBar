@@ -386,25 +386,12 @@ fn a_program_whose_exit_names_a_block_outside_it_is_refused_not_a_panic() {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut p = ir::build(&code, false, 256).expect("a bare s_endpgm builds");
     p.blocks[0].exit = ir::Exit::Jump(9_999);
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 256,
-        layout: vec![],
-        used: vec![],
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: 0,
-            threads: [1, 1, 1],
-        }),
-        code,
-    };
     let st = structure::structure(&p);
     eprintln!(
         "structure -> {:?}",
         st.as_ref().map(|_| "ok").map_err(|e| format!("{e:?}"))
     );
     assert!(st.is_err(), "structure must refuse an exit that names a block outside the program");
-    let io = io::raise(&p, &native);
 }
 
 /// Lowers a compute program with the root parameters `layout` (in user
