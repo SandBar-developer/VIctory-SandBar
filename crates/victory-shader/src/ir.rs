@@ -2067,8 +2067,11 @@ mod tests {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             // Either answer is fine; a panic is the failure this test exists to catch.
             for wave64 in [false, true] {
-                if build(&code, wave64, 256).is_ok() {
+                if let Ok(p) = build(&code, wave64, 256) {
                     built += 1;
+                    // The pass that runs next in production (`structure::structure`), so a
+                    // program that builds but cannot be read structurally is caught here too.
+                    let _ = crate::structure::structure(&p);
                 }
             }
         }
