@@ -48,34 +48,42 @@ impl DynamicSlots {
     fn plain_alloc(&mut self, n: u32) -> Option<u32> {
         let taken = self.plain.as_mut()?;
         let end = taken.len();
-        let enough = n > 0 && self.free >= n && n < self.too_long;
-        let n = n as usize;
-        let cursor = self.cursor as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
+        if n == 0 || n > self.free || n >= self.too_long {
+            return None;
         }
-        let Some(first) = found else {
-            if enough {
-                self.too_long = self.too_long.min(n as u32);
+        let count = n as usize;
+        let cursor = self.cursor as usize;
+        // Most allocations immediately follow the last one. Check that slice
+        // before walking the heap for a gap, while the heap lock is held.
+        let find = |slots: &[bool]| {
+            if slots.len() < count {
+                return None;
             }
+            if !slots[..count].contains(&true) {
+                return Some(0);
+            }
+            let mut run = 0;
+            for (i, &used) in slots.iter().enumerate() {
+                run = if used { 0 } else { run + 1 };
+                if run == count {
+                    return Some(i + 1 - count);
+                }
+            }
+            None
+        };
+        let first = find(&taken[cursor..]).map(|i| cursor + i).or_else(|| {
+            // A run may cross the cursor on the second scan, but never the end.
+            let limit = cursor.saturating_add(count - 1).min(end);
+            (cursor > 0).then(|| find(&taken[..limit])).flatten()
+        });
+        let Some(first) = first else {
+            self.too_long = n;
             return None;
         };
-        taken[first..first + n].fill(true);
-        self.free -= n as u32;
-        self.cursor = ((first + n) % end) as u32;
+        let next = first + count;
+        taken[first..next].fill(true);
+        self.free -= n;
+        self.cursor = if next == end { 0 } else { next as u32 };
         Some(first as u32)
     }
 
@@ -916,6 +924,27 @@ mod tests {
             assert_eq!(slots.alloc(2), None);
             assert_eq!(oracle.alloc(2), None);
             assert_invariants_and_occupancy(&slots, &oracle, true);
+        }
+    }
+
+    #[test]
+    fn plain_next_fit_matches_reference() {
+        for cap in [0, 1, 17, 64, 257, 4097] {
+            let mut slots = DynamicSlots::new(cap);
+            slots.plain = Some(vec![false; cap as usize]);
+            let mut reference = ReferenceSlots::new(cap);
+            let mut rng = Rng::new(101);
+            for _ in 0..10_000 {
+                let at = rng.range(cap + 1);
+                let count = rng.range(32);
+                if rng.range(2) == 0 {
+                    assert_eq!(slots.alloc(count), reference.alloc(count));
+                } else {
+                    assert_eq!(slots.release(at, count), reference.release(at, count));
+                }
+                assert_eq!(slots.free(), reference.free);
+                assert_eq!(slots.cursor, reference.next);
+            }
         }
     }
 
