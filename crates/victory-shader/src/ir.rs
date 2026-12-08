@@ -2029,7 +2029,7 @@ mod tests {
             // One to three mutations: a flipped bit, a replaced word, an inserted word, a splice
             // from another seed.
             for _ in 0..1 + rng.below(3) {
-                match rng.below(4) {
+                match rng.below(6) {
                     0 => {
                         let at = rng.below(words.len());
                         words[at] ^= 1 << rng.below(32);
@@ -2041,6 +2041,16 @@ mod tests {
                     2 => {
                         let at = rng.below(words.len() + 1);
                         words.insert(at, rng.next() as u32);
+                    }
+                    3 => {
+                        // A program that ends between two instructions: the decoder sees a
+                        // partial word, which is what a short read of the title's file gives.
+                        let keep = rng.below(words.len());
+                        words.truncate(keep.max(1));
+                    }
+                    4 => {
+                        // The other direction: trailing words that are not the program's own.
+                        words.push(rng.next() as u32);
                     }
                     _ => {
                         let other = seeds[rng.below(seeds.len())];
