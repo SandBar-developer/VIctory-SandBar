@@ -1945,6 +1945,7 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -2002,26 +2003,13 @@ mod tests {
     /// Deterministic on purpose - a fixed seed and no clock - so a failure names its own input.
     #[test]
     fn a_mutated_program_is_refused_or_built_never_a_panic() {
-        /// xorshift64*: a seeded spread without a dependency.
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                self.0 ^= self.0 >> 12;
-                self.0 ^= self.0 << 25;
-                self.0 ^= self.0 >> 27;
-                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-            }
-            fn below(&mut self, n: usize) -> usize {
-                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
-            }
-        }
         // Programs that build today: one instruction; a branch and a join; a loop with a phi.
         let seeds: [&[u32]; 3] = [
             &[S_ENDPGM],
             &[0xBF88_0000 | 1, S_ENDPGM, S_ENDPGM],
             &[0xBF88_0000 | 2, 0xBF82_0000 | 1, S_ENDPGM, S_ENDPGM],
         ];
-        let mut rng = Rng(0x5EED_1234_ABCD_0001);
+        let mut rng = Rng::new(0x5EED_1234_ABCD_0001);
         let mut built = 0usize;
         for round in 0..4_000 {
             let seed = seeds[round % seeds.len()];

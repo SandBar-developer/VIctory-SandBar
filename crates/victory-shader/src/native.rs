@@ -988,6 +988,7 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];
@@ -1009,20 +1010,7 @@ mod tests {
     /// Deterministic: a fixed seed and no clock.
     #[test]
     fn random_and_mutated_parts_are_refused_or_read_never_a_panic() {
-        /// xorshift64*: a seeded spread without a dependency.
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                self.0 ^= self.0 >> 12;
-                self.0 ^= self.0 << 25;
-                self.0 ^= self.0 >> 27;
-                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-            }
-            fn below(&mut self, n: usize) -> usize {
-                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
-            }
-        }
-        let mut rng = Rng(0x1234_5678_9ABC_0001);
+        let mut rng = Rng::new(0x1234_5678_9ABC_0001);
         // From nowhere: whatever the parser does with a length it did not choose. Every fourth
         // one carries the `FSPX` magic, because bytes from nowhere essentially never start with
         // it and the `fspx_program` branch would otherwise go untouched by this test.
@@ -1082,18 +1070,6 @@ mod tests {
     /// layout that does not match it is the same shape of accident as #57.
     #[test]
     fn mutated_programs_handed_to_the_io_and_resource_passes_never_panic() {
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                self.0 ^= self.0 >> 12;
-                self.0 ^= self.0 << 25;
-                self.0 ^= self.0 >> 27;
-                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-            }
-            fn below(&mut self, n: usize) -> usize {
-                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
-            }
-        }
         let fixture = xbch(&fssm(&[(HwStage::Ls, &VS_CODE)]));
         let part = part(&[(KIND_NATIVE, &fixture)]);
         let native = native_programs(&part)
@@ -1101,7 +1077,7 @@ mod tests {
             .remove(0);
         const ENDPGM: u32 = 0xBF81_0000;
         let seeds: [&[u32]; 2] = [&[ENDPGM], &[0xBF88_0000 | 1, ENDPGM, ENDPGM]];
-        let mut rng = Rng(0x0BAD_F00D_1234_0001);
+        let mut rng = Rng::new(0x0BAD_F00D_1234_0001);
         let mut built = 0usize;
         for round in 0..2_000 {
             let mut words: Vec<u32> = seeds[round % seeds.len()].to_vec();

@@ -169,6 +169,7 @@ pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     #[test]
     fn round_trips_parts() {
@@ -190,25 +191,12 @@ mod tests {
     /// Deterministic: a fixed seed and no clock, so a failure names its own input.
     #[test]
     fn a_mutated_container_is_refused_or_parsed_never_a_panic() {
-        /// xorshift64*: a seeded spread without a dependency.
-        struct Rng(u64);
-        impl Rng {
-            fn next(&mut self) -> u64 {
-                self.0 ^= self.0 >> 12;
-                self.0 ^= self.0 << 25;
-                self.0 ^= self.0 >> 27;
-                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-            }
-            fn below(&mut self, n: usize) -> usize {
-                if n == 0 { 0 } else { (self.next() % n as u64) as usize }
-            }
-        }
         let seed = build(&[
             (FourCC::SFI0, &[1, 2, 3, 4]),
             (FourCC::HASH, &[9; 20]),
             (FourCC::PSV0, &[7; 33]),
         ]);
-        let mut rng = Rng(0xC0FF_EE12_3456_0001);
+        let mut rng = Rng::new(0xC0FF_EE12_3456_0001);
         let mut parsed = 0usize;
         for _ in 0..2_000 {
             let mut bytes = seed.clone();
