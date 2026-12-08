@@ -80,9 +80,306 @@ struct Slot {
     home_n: AtomicUsize,
     _rest: [u64; 3],
     lines: [AtomicU64; WORDS],
+    /// [`shapes_on`]: the lines of `lines` a store that reads what it
+    /// changes noted, and those a vector store did.
+    rmw: [AtomicU64; WORDS],
+    vector: [AtomicU64; WORDS],
 }
 const SLOT: usize = size_of::<Slot>();
-const _: () = assert!(SLOT == 192 && std::mem::offset_of!(Slot, lines) == LINES_AT as usize);
+const _: () = assert!(SLOT == 448 && std::mem::offset_of!(Slot, lines) == LINES_AT as usize);
+const RMW_AT: u32 = std::mem::offset_of!(Slot, rmw) as u32;
+const VECTOR_AT: u32 = std::mem::offset_of!(Slot, vector) as u32;
+
+/// `VICTORY_ARENA_STORE_SHAPES=1` (off by default; a measurement, with
+/// `VICTORY_ARENA_COVER_STATS=1` for the ranges the card reads): the stubs
+/// made while it is on also note, by line, the shape of the store: one that
+/// reads what it changes (`add`, `inc`, `lock dec`, `xadd`), a vector store,
+/// or a plain one; the sweep counts each shape's lines inside and outside
+/// the ranges of the arena the card reads (`mirror::card_reads`).
+///
+/// Why: whether the stores that read title memory (counters, by their
+/// shape) change anything the card reads, or only share a page with it.
+fn shapes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_STORE_SHAPES"))
+}
+
+/// Lines by shape (plain, reads what it changes, vector), inside and outside
+/// the ranges the card reads, and with no view in the arena ([`shapes_on`]).
+static SHAPES: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// The shape of the store `code`: 0 plain, 1 one that reads what it changes,
+/// 2 a vector store.
+fn shape(code: &[u8], insn: &Insn) -> usize {
+    if insn.vex.is_some() {
+        return 2;
+    }
+    match (code[insn.opcode.0], code.get(insn.opcode.0 + 1)) {
+        (0x0f, Some(0xc0 | 0xc1 | 0xb0 | 0xb1)) => 1,
+        (0x0f, Some(0x90..=0x9f)) => 0,
+        (0x0f, _) => 2,
+        (0x88 | 0x89 | 0xc6 | 0xc7, _) => 0,
+        _ => 1,
+    }
+}
+
+/// `VICTORY_ARENA_HOOK_COUNTS_RAM=1` (off by default): a locked count of one
+/// up or down (`lock inc`/`dec`, `lock xadd`, `lock add`/`sub` of 1) is made
+/// in title memory alone: its stub notes no line and puts nothing into the
+/// page's home.
+///
+/// Why: such stores are the title's own bookkeeping (counts of the holders
+/// of a record, with the record freed at zero), in records that share pages
+/// with what the card reads; the card reads none of them. They were lines
+/// told and bytes put into the homes at every sweep for nothing.
+///
+/// shortcut: taken from the store's shape alone; a locked count of one that
+/// the card did read would go stale in its home.
+fn counts_ram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_COUNTS_RAM"))
+}
+
+/// Whether the store `code` is a locked count of one up or down ([`counts_ram_on`]).
+fn counts(code: &[u8], insn: &Insn) -> bool {
+    if insn.vex.is_some() || !code[..insn.prefixes].contains(&0xf0) {
+        return false;
+    }
+    let field = insn.modrm >> 3 & 7;
+    let one = || matches!(code.get(insn.imm.0..insn.imm.1), Some([1] | [0xff]));
+    match (code[insn.opcode.0], code.get(insn.opcode.0 + 1)) {
+        (0x0f, Some(0xc0 | 0xc1)) => true,
+        (0xfe | 0xff, _) => field <= 1,
+        (0x83, _) => matches!(field, 0 | 5) && one(),
+        _ => false,
+    }
+}
+
+/// `VICTORY_ARENA_HOOK_FLAGS_RAM=1` (off by default): a store that sets or
+/// clears one or two bits (`or`/`and` with an immediate, `bts`/`btr`/`btc`,
+/// and a locked `or`/`and` of a register) is made in title memory alone, as
+/// the counts are with [`counts_ram_on`].
+///
+/// Why: such stores are the title's state and changed marks in its own
+/// records, tested by its code alone; the records share pages with what the
+/// card reads.
+///
+/// shortcut: taken from the store's shape alone, and with less certainty
+/// than the counts; a mark the card did read would go stale in its home.
+fn flags_ram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_FLAGS_RAM"))
+}
+
+/// Whether the store `code` sets or clears one or two bits ([`flags_ram_on`]).
+fn flags(code: &[u8], insn: &Insn) -> bool {
+    if insn.vex.is_some() {
+        return false;
+    }
+    let locked = code[..insn.prefixes].contains(&0xf0);
+    let field = insn.modrm >> 3 & 7;
+    // The immediate, with its sign carried up.
+    let imm = || {
+        let bytes = code.get(insn.imm.0..insn.imm.1).filter(|b| !b.is_empty() && b.len() <= 4)?;
+        let mut v = 0u64;
+        for (i, &b) in bytes.iter().enumerate() {
+            v |= u64::from(b) << (8 * i);
+        }
+        let up = 64 - 8 * bytes.len() as u32;
+        Some(((v << up) as i64 >> up, v))
+    };
+    match (code[insn.opcode.0], code.get(insn.opcode.0 + 1)) {
+        (0x80 | 0x81 | 0x83, _) => match (field, imm()) {
+            (1, Some((_, raw))) => (1..=2).contains(&raw.count_ones()),
+            (4, Some((v, _))) => (1..=2).contains(&(!v).count_ones()),
+            _ => false,
+        },
+        (0x08 | 0x09 | 0x20 | 0x21, _) => locked,
+        (0x0f, Some(0xab | 0xb3 | 0xbb)) => true,
+        (0x0f, Some(0xba)) => field >= 5,
+        _ => false,
+    }
+}
+
+/// `VICTORY_ARENA_HOOK_UPDATES_RAM=1` (off by default): the rest of the
+/// stores that read what they change are made in title memory alone, as the
+/// counts are with [`counts_ram_on`]: an `and` of a 64-bit place with nought
+/// (a pointer made null), an `add`/`sub` of a 64-bit register (pointers
+/// moved by a distance), and a count of one up or down with no lock.
+///
+/// Why: the title's own pointers and the element counts of its containers,
+/// in records that share pages with what the card reads.
+///
+/// shortcut: taken from the store's shape alone; few places (8 known), so
+/// little work is saved.
+fn updates_ram_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_UPDATES_RAM"))
+}
+
+/// Whether the store `code` is one of [`updates_ram_on`]'s.
+fn updates(code: &[u8], insn: &Insn) -> bool {
+    if insn.vex.is_some() || code[..insn.prefixes].contains(&0xf0) {
+        return false;
+    }
+    let wide = insn.rex.is_some_and(|r| r & 8 != 0);
+    let field = insn.modrm >> 3 & 7;
+    let imm = code.get(insn.imm.0..insn.imm.1);
+    match code[insn.opcode.0] {
+        0x83 => match field {
+            4 => wide && imm == Some(&[0][..]),
+            0 | 5 => matches!(imm, Some([1] | [0xff])),
+            _ => false,
+        },
+        0x01 | 0x29 => wide,
+        0xfe | 0xff => field <= 1,
+        _ => false,
+    }
+}
+
+/// A slot's lines by shape counted ([`shapes_on`]): `taken` its lines, `views`
+/// where its page is shown.
+fn count_shapes(slot: &Slot, taken: &[u64; WORDS], views: &[usize]) {
+    let arena = views.iter().copied().find(|&v| crate::arena::holds_block(v / BLOCK));
+    for (w, &all) in taken.iter().enumerate() {
+        let (rmw, vector) = (slot.rmw[w].swap(0, AcqRel), slot.vector[w].swap(0, AcqRel));
+        let mut bits = all;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let kind = if rmw >> bit & 1 != 0 {
+                1
+            } else if vector >> bit & 1 != 0 {
+                2
+            } else {
+                0
+            };
+            // (`VICTORY_POOL_ALLOCS`: the lines of the title's bookkeeping.)
+            if kind == 1
+                && let Some(&view) = views.first()
+            {
+                super::allocs::cpu_line(view, w * 64 + bit);
+            }
+            let line = (w * 64 + bit) * 64;
+            let place = match arena {
+                None => 2,
+                Some(at) => usize::from(super::mirror::card_reads(at + line, at + line + 64) != Some(true)),
+            };
+            SHAPES[kind][place].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// `VICTORY_ARENA_HOOK_DIRECT_VERIFY=<N>` (off by default; a measurement,
+/// with `VICTORY_ARENA_HOOK_DIRECT=1`, and `VICTORY_ARENA_STORE_SHAPES=1` for
+/// the shapes): one in `N` of the lines the sweep takes from a slot with a
+/// home is compared with the home's. A line that differs is looked at again
+/// at the next sweep: noted again by then (still being written), the same
+/// (its store's put came after the look), or still differing with no store
+/// since: a stale line of the home, counted by the shape of its store.
+///
+/// Why: homes were found differing from title memory in bytes the card
+/// reads, 100 ms after anything wrote them (`VICTORY_ARENA_DIRECT_CHECK`);
+/// this says whether the stubs' own puts leave them so (two threads' puts
+/// of one place can land in the other order than their stores), and for
+/// which stores. Reads the homes back from the card's memory: slow.
+fn verify_every() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_ARENA_HOOK_DIRECT_VERIFY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// A line whose home differed when its slot's lines were taken.
+struct Doubt {
+    slot: u32,
+    block: usize,
+    line: u16,
+    kind: u8,
+}
+static DOUBTS: Mutex<Vec<Doubt>> = Mutex::new(Vec::new());
+
+/// [`verify_every`]'s counts by shape (plain, reads what it changes,
+/// vector): lines compared, differing at once, noted again by the next
+/// sweep, the same by then, still differing, those lines' differing bytes,
+/// and not comparable any more.
+static VERIFIED: [[AtomicU64; 7]; 3] = [const { [const { AtomicU64::new(0) }; 7] }; 3];
+
+/// The bytes of `slot`'s line `line` that differ between our view and the
+/// home (`None`: no home now, or not readable).
+fn line_differs(slot: &Slot, line: usize) -> Option<usize> {
+    let (delta, home) = (slot.delta.load(Acquire), slot.home.load(Acquire));
+    if delta == 0 || home == 0 {
+        return None;
+    }
+    let ours = (slot.block.load(Relaxed) * BLOCK).wrapping_add(delta).wrapping_add(line * 64);
+    let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+    if read(ours, &mut a) != 64 || read(ours.wrapping_add(home), &mut b) != 64 {
+        return None;
+    }
+    Some(a.iter().zip(&b).filter(|(x, y)| x != y).count())
+}
+
+/// [`verify_every`]: the lines `taken` from slot `i`, one in so many,
+/// compared with the home. Before [`count_shapes`] takes the shapes.
+fn verify_taken(i: usize, slot: &Slot, taken: &[u64; WORDS]) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let every = verify_every();
+    for (w, &all) in taken.iter().enumerate() {
+        if all == 0 {
+            continue;
+        }
+        let (rmw, vector) = (slot.rmw[w].load(Relaxed), slot.vector[w].load(Relaxed));
+        let mut bits = all;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if !TURN.fetch_add(1, Relaxed).is_multiple_of(every) {
+                continue;
+            }
+            let kind = if rmw >> bit & 1 != 0 {
+                1
+            } else if vector >> bit & 1 != 0 {
+                2
+            } else {
+                0
+            };
+            let line = w * 64 + bit;
+            let Some(n) = line_differs(slot, line) else {
+                continue;
+            };
+            VERIFIED[kind][0].fetch_add(1, Relaxed);
+            if n != 0 {
+                VERIFIED[kind][1].fetch_add(1, Relaxed);
+                let mut doubts = DOUBTS.lock().unwrap_or_else(|e| e.into_inner());
+                if doubts.len() < 8192 {
+                    doubts.push(Doubt { slot: i as u32, block: slot.block.load(Relaxed), line: line as u16, kind: kind as u8 });
+                }
+            }
+        }
+    }
+}
+
+/// [`verify_every`]: the lines that differed at the last sweep, looked at
+/// again before this one takes any.
+fn verify_doubts(t: &Tables) {
+    let doubts = std::mem::take(&mut *DOUBTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for d in doubts {
+        let (slot, line, counts) = (&t.slots[d.slot as usize], usize::from(d.line), &VERIFIED[usize::from(d.kind)]);
+        if slot.block.load(Relaxed) != d.block {
+            counts[6].fetch_add(1, Relaxed);
+        } else if slot.lines[line / 64].load(Relaxed) >> (line % 64) & 1 != 0 {
+            counts[2].fetch_add(1, Relaxed);
+        } else {
+            match line_differs(slot, line) {
+                None => counts[6].fetch_add(1, Relaxed),
+                Some(0) => counts[3].fetch_add(1, Relaxed),
+                Some(n) => {
+                    counts[5].fetch_add(n as u64, Relaxed);
+                    counts[4].fetch_add(1, Relaxed)
+                }
+            };
+        }
+    }
+}
 const HOME_AT: u8 = 24;
 const _: () = assert!(std::mem::offset_of!(Slot, home) == HOME_AT as usize);
 
@@ -418,12 +715,20 @@ const DIRECT_SLOTS: usize = 30;
 /// Places given an `int3` ([`int3_on`]), and the runs it sent to their stubs.
 const INT3_PLACES: usize = 31;
 const INT3_RUNS: usize = 32;
-const N_COUNTS: usize = 33;
+/// Places not patched themselves because a span patched in the same batch
+/// holds their store ([`settle`]), and those put off a batch for it.
+const COVERED: usize = 33;
+const PUT_OFF: usize = 34;
+/// Places patched with a span that starts before them (`spans::before_on`).
+const BEFORE: usize = 35;
+const N_COUNTS: usize = 36;
 static COUNTS: [AtomicU64; N_COUNTS] = [const { AtomicU64::new(0) }; N_COUNTS];
 static SPANS_ALL: AtomicU64 = AtomicU64::new(0);
 /// Places patched since the start.
 static PATCHED_ALL: AtomicU64 = AtomicU64::new(0);
 static CACHED_ALL: AtomicU64 = AtomicU64::new(0);
+static COVERED_ALL: AtomicU64 = AtomicU64::new(0);
+static BEFORE_ALL: AtomicU64 = AtomicU64::new(0);
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Relaxed);
@@ -444,7 +749,7 @@ pub(crate) fn line(frames: f64) {
     }
     let c: [u64; N_COUNTS] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;
-    if int3_on() {
+    if int3_on() || super::spans::before_on() {
         tracing::info!(
             "arena hooks: places too short for a jump given an int3 that sends them to their stubs (VICTORY_ARENA_HOOK_INT3): {} in all, a frame {:.2} given and {:.1} runs sent",
             INT3_ALL.load(Relaxed),
@@ -456,6 +761,38 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "arena hooks: stores put into the pages' homes by the stubs (VICTORY_ARENA_HOOK_DIRECT): a frame {:.1} slots told with their home holding their bytes",
             per(c[DIRECT_SLOTS])
+        );
+    }
+    if shapes_on() {
+        let n: [[f64; 3]; 3] = std::array::from_fn(|k| std::array::from_fn(|p| per(SHAPES[k][p].swap(0, Relaxed))));
+        tracing::info!(
+            "arena hooks: lines the stubs noted by the store's shape, a frame (VICTORY_ARENA_STORE_SHAPES; in a range the card reads / in the arena outside those / page with no view in the arena): plain {:.1} / {:.1} / {:.1}; reads what it changes {:.1} / {:.1} / {:.1}; vector {:.1} / {:.1} / {:.1}",
+            n[0][0], n[0][1], n[0][2], n[1][0], n[1][1], n[1][2], n[2][0], n[2][1], n[2][2]
+        );
+    }
+    super::allocs::line();
+    if verify_every() != 0 {
+        let of = |k: usize| -> Vec<String> { VERIFIED[k].iter().map(|n| format!("{:.2}", per(n.swap(0, Relaxed)))).collect() };
+        tracing::info!(
+            "arena hooks: lines taken compared with their home, a frame (VICTORY_ARENA_HOOK_DIRECT_VERIFY; compared / differing at once / noted again by the next sweep / the same by then / still differing / their bytes / not comparable): plain {}; reads what it changes {}; vector {}",
+            of(0).join(" / "),
+            of(1).join(" / "),
+            of(2).join(" / ")
+        );
+    }
+    if super::spans::before_on() {
+        tracing::info!(
+            "arena hooks: places taken with the instructions before them (VICTORY_ARENA_HOOK_SPAN_BEFORE): {} in all, a frame {:.2}",
+            BEFORE_ALL.fetch_add(c[BEFORE], Relaxed) + c[BEFORE],
+            per(c[BEFORE])
+        );
+    }
+    if collided_on() {
+        tracing::info!(
+            "arena hooks: places of one batch whose bytes meet settled before any is patched (VICTORY_ARENA_HOOK_COLLIDED): {} held by another's span in all, a frame {:.2} held and {:.2} put off a batch",
+            COVERED_ALL.fetch_add(c[COVERED], Relaxed) + c[COVERED],
+            per(c[COVERED]),
+            per(c[PUT_OFF])
         );
     }
     tracing::info!(
@@ -839,10 +1176,78 @@ pub(crate) struct Insn {
     reg: Option<usize>,
     /// Whether the base is the stack pointer.
     rsp_base: bool,
+    /// Whether it reads and may write `rax` besides (`cmpxchg`).
+    rax: bool,
+}
+
+/// `VICTORY_ARENA_HOOK_YMM=1` (off by default): 32-byte stores (the VEX
+/// moves of a `ymm` register) are taken as the 16-byte ones are.
+///
+/// Why: they were left to the guards (about 70 guard faults a frame at 15
+/// places while turning in the city). A stub runs the title's instruction
+/// again at our view, so it needs nothing of the wider register; 32 bytes
+/// are in two 64-byte lines at most, as 16 are.
+fn ymm_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_YMM"))
 }
 
 /// The store at the start of `code`, if it is in a form taken here.
 pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
+    let insn = parse_all(code, ymm_on(), forms_on(), more_on())?;
+    if insn.rax && !cmpxchg_on() {
+        return Err(Refusal::Form);
+    }
+    Ok(insn)
+}
+
+/// `VICTORY_ARENA_HOOK_MORE_FORMS=1` (off by default): the forms of store
+/// still left to the guards while turning in the city are taken: one float
+/// or double of a vector register (`movss`/`movsd`, `F3`/`F2 0F 11`, and as
+/// VEX), its low or high 8 bytes (`movlps`/`movhps`, `0F 13`/`0F 17`), a
+/// part of it picked by a constant (VEX `pextrb`/`w`/`d`/`q`, `extractps`),
+/// and a compare-and-exchange (`cmpxchg`, `0F B0`/`B1`).
+///
+/// Why: about 0.4-1.5 guard faults a frame at some 20 refused places were
+/// all of these forms; most store real data (single floats).
+fn more_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || crate::switch::on("VICTORY_ARENA_HOOK_MORE_FORMS"))
+}
+
+/// `VICTORY_ARENA_HOOK_CMPXCHG=1` (off by default): the compare-and-exchange
+/// is among [`more_on`]'s forms.
+///
+/// Why off: the one run with it ended in a breakpoint of the title's own at
+/// the end of loading, and the same run without it did not (one of each; the
+/// cause in the stub is not found). One place faults, 0.1 times a frame.
+fn cmpxchg_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || crate::switch::on("VICTORY_ARENA_HOOK_CMPXCHG"))
+}
+
+/// `VICTORY_ARENA_HOOK_FORMS=1` (off by default): three more forms of store
+/// are taken: the low 4 or 8 bytes of a vector register (`movd`/`movq`,
+/// opcodes `0F 7E` and `0F D6`, with `66` or as VEX), and a condition's byte
+/// (`setcc`, `0F 90`-`0F 9F`).
+///
+/// Why: with the 32-byte stores taken, these were most of the guard faults
+/// left at refused places while turning in the city (about 175 a frame at
+/// 30 places: the ends of a copy's loop, and one `setne`).
+fn forms_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_FORMS"))
+}
+
+/// [`parse`]; `ymm`: 32-byte stores are taken ([`ymm_on`]); `forms`: the
+/// forms of [`forms_on`] are.
+#[cfg(test)]
+fn parse_with(code: &[u8], ymm: bool, forms: bool) -> Result<Insn, Refusal> {
+    parse_all(code, ymm, forms, false)
+}
+
+/// [`parse_with`]; `more`: the forms of [`more_on`] are taken.
+fn parse_all(code: &[u8], ymm: bool, forms: bool, more: bool) -> Result<Insn, Refusal> {
     use Refusal::*;
     let get = |i: usize| code.get(i).copied().ok_or(Form);
     let mut i = 0;
@@ -875,7 +1280,7 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
         return Err(Evex);
     }
     let mut vex = None;
-    let (mut long, mut pp) = (false, 0u8);
+    let (mut long, mut pp, mut map3) = (false, 0u8, false);
     if first == 0xc4 || first == 0xc5 {
         if rex.is_some() || lock || narrow || rep != 0 {
             return Err(Form);
@@ -890,7 +1295,8 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
             (r, x, b, w, map, vvvv, last) = (!b1 >> 7 & 1, !b1 >> 6 & 1, !b1 >> 5 & 1, b2 >> 7, b1 & 31, b2 >> 3 & 15, b2);
             vex = Some(([first, b1, b2], 3));
         }
-        if map != 1 || vvvv != 15 {
+        map3 = more && map == 3;
+        if (map != 1 && !map3) || vvvv != 15 {
             return Err(Form);
         }
         (long, pp) = (last >> 2 & 1 != 0, last & 3);
@@ -907,6 +1313,8 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
     // general register operand, and the bytes of a constant after the address.
     enum Kind {
         Vector,
+        /// A vector register's part, picked by a constant of one byte.
+        VectorImm,
         Reg,
         /// With a constant of these bytes; the register field must be one of these.
         Imm(usize, &'static [u8]),
@@ -918,20 +1326,43 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
     if vex.is_some() {
         let op = get(i)?;
         i += 1;
-        if !matches!((op, pp), (0x11 | 0x29, 0 | 1) | (0x7f, 1 | 2) | (0xe7, 1)) {
-            return Err(Form);
+        if map3 {
+            if long || pp != 1 || !(0x14..=0x17).contains(&op) {
+                return Err(Form);
+            }
+            (kind, size) = (Kind::VectorImm, match op {
+                0x14 => 1,
+                0x15 => 2,
+                0x16 if w != 0 => 8,
+                _ => 4,
+            });
+        } else if more && !long && matches!((op, pp), (0x11, 2 | 3) | (0x13 | 0x17, 0 | 1)) {
+            (kind, size) = (Kind::Vector, if (op, pp) == (0x11, 2) { 4 } else { 8 });
+        } else if forms && !long && matches!((op, pp), (0x7e | 0xd6, 1)) {
+            (kind, size) = (Kind::Vector, if op == 0xd6 || w != 0 { 8 } else { 4 });
+        } else {
+            if !matches!((op, pp), (0x11 | 0x29, 0 | 1) | (0x7f, 1 | 2) | (0xe7, 1)) {
+                return Err(Form);
+            }
+            if long && !ymm {
+                return Err(Wide);
+            }
+            (kind, size) = (Kind::Vector, if long { 32 } else { 16 });
         }
-        if long {
-            return Err(Wide);
-        }
-        (kind, size) = (Kind::Vector, 16);
     } else if first == 0x0f {
         let op = get(i + 1)?;
         i += 2;
         (kind, size) = match op {
             0x11 | 0x29 if rep == 0 && !lock => (Kind::Vector, 16),
+            0x11 if more && !lock && !narrow => (Kind::Vector, if rep == 0xf3 { 4 } else { 8 }),
+            0x13 | 0x17 if more && !lock && rep == 0 => (Kind::Vector, 8),
+            0xb0 if more && rep == 0 => (Kind::Reg, 1),
+            0xb1 if more && rep == 0 => (Kind::Reg, words),
             0x7f if !lock && ((narrow && rep == 0) || (rep == 0xf3 && !narrow)) => (Kind::Vector, 16),
             0xe7 if !lock && narrow && rep == 0 => (Kind::Vector, 16),
+            0x7e if forms && !lock && narrow && rep == 0 => (Kind::Vector, if w != 0 { 8 } else { 4 }),
+            0xd6 if forms && !lock && narrow && rep == 0 => (Kind::Vector, 8),
+            0x90..=0x9f if forms && !lock && rep == 0 => (Kind::Vector, 1),
             0xc0 if rep == 0 => (Kind::Reg, 1),
             0xc1 if rep == 0 => (Kind::Reg, words),
             _ => return Err(Form),
@@ -996,6 +1427,7 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
     i += disp_len;
     let imm_len = match kind {
         Kind::Imm(n, _) => n,
+        Kind::VectorImm => 1,
         _ => 0,
     };
     let imm = (i, i + imm_len);
@@ -1004,7 +1436,8 @@ pub(crate) fn parse(code: &[u8]) -> Result<Insn, Refusal> {
         return Err(Form);
     }
     let rsp_base = sib.is_some_and(|s| s & 7 == 4) && b == 0;
-    Ok(Insn { len: i, prefixes, rex, vex, opcode, modrm, sib, disp, imm, x, b, size, reg, rsp_base })
+    let rax = vex.is_none() && first == 0x0f && matches!(code[opcode_at + 1], 0xb0 | 0xb1);
+    Ok(Insn { len: i, prefixes, rex, vex, opcode, modrm, sib, disp, imm, x, b, size, reg, rsp_base, rax })
 }
 
 /// The registers a stub may use as scratch: none the instruction names
@@ -1013,7 +1446,7 @@ fn scratch(insn: &Insn) -> [u8; 3] {
     let mut out = [0; 3];
     let mut n = 0;
     for r in [0u8, 1, 2, 3, 6, 7] {
-        if insn.reg != Some(r as usize) && n < 3 {
+        if insn.reg != Some(r as usize) && !(insn.rax && r == 0) && n < 3 {
             out[n] = r;
             n += 1;
         }
@@ -1111,6 +1544,20 @@ impl Asm {
         self.b(&[0x72, 6]);
         self.b(&[0xf0, 0x48, 0x0f, 0xab, 0x40 | t << 3 | s, LINES_AT]);
     }
+
+    /// [`Asm::note`] for the first line of `[a]`, in the bits `at` bytes into
+    /// the slot ([`shapes_on`]).
+    fn note_shape(&mut self, a: u8, s: u8, t: u8, at: u32) {
+        self.b(&[0x48, 0x89, 0xc0 | a << 3 | t]);
+        self.b(&[0x48, 0xc1, 0xe8 | t, 6]);
+        self.b(&[0x81, 0xe0 | t]);
+        self.b(&((WORDS * 64 - 1) as u32).to_le_bytes());
+        self.b(&[0x48, 0x0f, 0xa3, 0x80 | t << 3 | s]);
+        self.b(&at.to_le_bytes());
+        self.b(&[0x72, 9]);
+        self.b(&[0xf0, 0x48, 0x0f, 0xab, 0x80 | t << 3 | s]);
+        self.b(&at.to_le_bytes());
+    }
 }
 
 /// The stub of the instruction `code` (taken apart as `insn`) placed at `at`,
@@ -1159,11 +1606,23 @@ pub(crate) fn stub(code: &[u8], insn: &Insn, at: usize, back: usize) -> Option<V
     m.b(&[0x9d]);
     m.b(&replay(code, insn, a));
     m.b(&[0x9c]);
-    m.note(a, s, c, 0);
-    if insn.size > 1 {
-        m.note(a, s, c, insn.size as u8 - 1);
+    // ([`counts_ram_on`]: a count of the title's own, in its memory alone.)
+    let ram_only = counts_ram_on() && counts(code, insn) || flags_ram_on() && flags(code, insn)
+        || updates_ram_on() && updates(code, insn);
+    if !ram_only {
+        m.note(a, s, c, 0);
+        if insn.size > 1 {
+            m.note(a, s, c, insn.size as u8 - 1);
+        }
     }
-    if direct_on() {
+    if shapes_on() && !ram_only {
+        match shape(code, insn) {
+            1 => m.note_shape(a, s, c, RMW_AT),
+            2 => m.note_shape(a, s, c, VECTOR_AT),
+            _ => {}
+        }
+    }
+    if direct_on() && !ram_only {
         // The bytes the store left (read back from our view), put into the
         // page's home on the card if it has one: c = home - our view.
         m.b(&[0x48, 0x8b, 0x40 | c << 3 | s, HOME_AT]);
@@ -1178,6 +1637,12 @@ pub(crate) fn stub(code: &[u8], insn: &Insn, at: usize, back: usize) -> Option<V
                 0x48, 0x8b, s << 3 | a, 0x48, 0x89, s << 3 | c,
                 0x48, 0x8b, 0x40 | s << 3 | a, 8, 0x48, 0x89, 0x40 | s << 3 | c, 8,
             ]),
+            32 => {
+                put.extend([0x48, 0x8b, s << 3 | a, 0x48, 0x89, s << 3 | c]);
+                for off in [8, 16, 24] {
+                    put.extend([0x48, 0x8b, 0x40 | s << 3 | a, off, 0x48, 0x89, 0x40 | s << 3 | c, off]);
+                }
+            }
             _ => return None,
         }
         m.b(&[0x74, put.len() as u8]);
@@ -1347,6 +1812,28 @@ struct Ready {
     span: bool,
     /// An `int3` in place of the jump ([`int3_on`]): one byte.
     int3: bool,
+    /// A span's stores after its first: each runs through the span's stub.
+    covers: Vec<usize>,
+    /// A span that starts before its place (`spans::find_before`): the
+    /// place, and the store's own part of the stub, where a thread that goes
+    /// on at the place is sent from the `int3` there. 0: none.
+    site: usize,
+    trap: usize,
+}
+
+impl Ready {
+    /// Where an `int3` at its place sends a thread (0: there is none).
+    fn trap(&self) -> usize {
+        if self.int3 { self.stub } else { self.trap }
+    }
+
+    /// Its place, and its bytes from there on: what the site file keeps.
+    fn kept(&self) -> (usize, Vec<u8>) {
+        match self.site {
+            0 => (self.at, self.old[..self.len].to_vec()),
+            site => (site, self.old[site - self.at..self.len].to_vec()),
+        }
+    }
 }
 
 /// The stub for the instruction at `at`, written; its jump's way.
@@ -1363,7 +1850,11 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
         (Some(c), c)
     } else if super::spans::on() {
         return match prepare_span(at, &code[..n]) {
-            Err(_) if int3_on() && int3_wanted(at) => prepare_int3(at, &old, &insn),
+            Err(why) => match super::spans::before_on().then(|| prepare_span_before(at)) {
+                Some(Ok(r)) => Ok(r),
+                _ if int3_on() && int3_wanted(at) => prepare_int3(at, &old, &insn),
+                _ => Err(why),
+            },
             r => r,
         };
     } else if int3_on() && int3_wanted(at) {
@@ -1379,7 +1870,7 @@ fn prepare(at: usize, taken: &[usize]) -> Result<Ready, Refusal> {
     }
     // SAFETY: room of ours for this stub, not yet reachable.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len()) };
-    Ok(Ready { place: None, at, len, old, stub: place, cave, span: false, int3: false })
+    Ok(Ready { place: None, at, len, old, stub: place, cave, span: false, int3: false, covers: Vec::new(), site: 0, trap: 0 })
 }
 
 /// The stub for the instruction at `at`, written, to be reached by an
@@ -1396,7 +1887,7 @@ fn prepare_int3(at: usize, old: &[u8; 16], insn: &Insn) -> Result<Ready, Refusal
     // (A span refused on the way: the place is taken, nothing to keep.)
     SPAN_WHY.set(0);
     int3_handler();
-    Ok(Ready { place: None, at, len: 1, old: *old, stub: place, cave: None, span: false, int3: true })
+    Ok(Ready { place: None, at, len: 1, old: *old, stub: place, cave: None, span: false, int3: true, covers: Vec::new(), site: 0, trap: 0 })
 }
 
 thread_local! {
@@ -1433,7 +1924,47 @@ fn prepare_span(at: usize, code: &[u8]) -> Result<Ready, Refusal> {
     unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
     let mut old = [0u8; 16];
     old[..span.len].copy_from_slice(&code[..span.len]);
-    Ok(Ready { place: None, at, len: span.len, old, stub: place, cave: None, span: true, int3: false })
+    let mut covers = Vec::new();
+    let mut off = 0;
+    for &p in &span.pieces {
+        if off > 0 && matches!(p, super::spans::Piece::Store(_)) {
+            covers.push(at + off);
+        }
+        off += p.len();
+    }
+    Ok(Ready { place: None, at, len: span.len, old, stub: place, cave: None, span: true, int3: false, covers, site: 0, trap: 0 })
+}
+
+/// A store whose span is refused, taken with the instructions before it
+/// (`spans::find_before`), its stub written.
+fn prepare_span_before(at: usize) -> Result<Ready, Refusal> {
+    let (span, code) = super::spans::find_before(at).map_err(|_| Refusal::Room)?;
+    let size = super::spans::stub(&code, &span, span.at).ok_or(Refusal::Room)?.len();
+    let place = room(span.at, size).ok_or(Refusal::Room)?;
+    let (stub, starts) = super::spans::stub_at(&code, &span, place).ok_or(Refusal::Room)?;
+    if stub.len() != size || i32::try_from(place as i64 - (span.at + 5) as i64).is_err() {
+        return Err(Refusal::Room);
+    }
+    let (mut covers, mut trap, mut off) = (Vec::new(), 0, 0);
+    for (&p, &start) in span.pieces.iter().zip(&starts) {
+        if matches!(p, super::spans::Piece::Store(_)) {
+            covers.push(span.at + off);
+        }
+        if span.at + off == at {
+            trap = place + start;
+        }
+        off += p.len();
+    }
+    if trap == 0 || at < span.at + 5 {
+        return Err(Refusal::Room);
+    }
+    // SAFETY: room of ours for this stub, not yet reachable.
+    unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), place as *mut u8, stub.len()) };
+    let mut old = [0u8; 16];
+    old[..span.len].copy_from_slice(&code[..span.len]);
+    SPAN_WHY.set(0);
+    int3_handler();
+    Ok(Ready { place: None, at: span.at, len: span.len, old, stub: place, cave: None, span: true, int3: false, covers, site: at, trap })
 }
 
 /// Whether a place may be patched now: no thread's next instruction inside
@@ -1598,6 +2129,66 @@ fn apply(ready: &[Ready]) -> Vec<Result<(), Refusal>> {
 static CHANGED_SPAN: AtomicUsize = AtomicUsize::new(0);
 static CHANGED_BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// `VICTORY_ARENA_HOOK_COLLIDED=1` (off by default): the places of one batch
+/// whose bytes meet are settled before any is patched ([`settle`]), and a
+/// place whose bytes changed under it is made ready again from the bytes
+/// there now, in the next batch, as one with a thread inside is.
+///
+/// Why: every place of a batch is made ready from the title's bytes before
+/// any is patched, so a span (`super::spans`) that runs over a later store
+/// queued with it, or over the padding another's short jump lands in, met
+/// that one's patch: the second of the two found its bytes changed and was
+/// left to the guards for the rest of the run (about 140 guard faults a
+/// frame at such places while turning in the city).
+fn collided_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_COLLIDED"))
+}
+
+/// What becomes of a place of a batch ([`settle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    /// Patched.
+    Keep,
+    /// Its store is one a kept span's stub runs: nothing to patch.
+    Covered,
+    /// Its bytes meet another's: made ready again in the next batch.
+    Again,
+}
+
+/// The places of a batch that can be patched together. In the order of their
+/// addresses, the first of two whose bytes meet is kept: the second is a
+/// store of its span (held by it), or waits a batch. A short jump's padding
+/// gives way to a span that ends in it.
+fn settle(ready: &[Ready]) -> Vec<Fate> {
+    let mut fates = vec![Fate::Keep; ready.len()];
+    let mut order: Vec<usize> = (0..ready.len()).collect();
+    // (Of two at one address, the longer first: a span from before another's place.)
+    order.sort_unstable_by_key(|&i| (ready[i].at, std::cmp::Reverse(ready[i].len)));
+    let meets = |cave: usize, r: &Ready| cave < r.at + r.len && r.at < cave + 5;
+    let mut kept: Vec<usize> = Vec::with_capacity(ready.len());
+    for i in order {
+        let r = &ready[i];
+        if let Some(a) = kept.last().map(|&j| &ready[j]).filter(|a| r.at < a.at + a.len) {
+            fates[i] = if a.span && a.covers.contains(&r.at) { Fate::Covered } else { Fate::Again };
+            continue;
+        }
+        if r.cave.is_some_and(|c| kept.iter().any(|&j| meets(c, &ready[j]))) {
+            fates[i] = Fate::Again;
+            continue;
+        }
+        kept.retain(|&j| {
+            let gives = ready[j].cave.is_some_and(|c| meets(c, r));
+            if gives {
+                fates[j] = Fate::Again;
+            }
+            !gives
+        });
+        kept.push(i);
+    }
+    fates
+}
+
 /// The queued places patched where they can be.
 fn patch_queued() {
     super::sitecache::take_new();
@@ -1616,8 +2207,8 @@ fn patch_queued() {
                 taken.extend(r.cave);
                 r.place = Some(p);
                 // Before the byte is written: a thread may take it at once.
-                if r.int3 {
-                    p.int3.store(r.stub, Release);
+                if r.trap() != 0 {
+                    p.int3.store(r.trap(), Release);
                 }
                 ready.push(r);
             }
@@ -1629,6 +2220,32 @@ fn patch_queued() {
             }
         }
     }
+    if collided_on() {
+        let fates = settle(&ready);
+        let mut keep = Vec::with_capacity(ready.len());
+        for (r, fate) in ready.into_iter().zip(fates) {
+            let Some(p) = r.place.filter(|_| fate != Fate::Keep) else {
+                keep.push(r);
+                continue;
+            };
+            // Not written: no thread can take an int3 there.
+            if r.trap() != 0 {
+                p.int3.store(0, Release);
+            }
+            if fate == Fate::Covered {
+                p.state.store(DONE, Release);
+                count(COVERED, 1);
+            } else if p.tries.fetch_add(1, Relaxed) < TRIES {
+                count(PUT_OFF, 1);
+                QUEUED_NOW.fetch_add(1, Relaxed);
+            } else {
+                p.why.store(Refusal::Changed as u8 + 1, Relaxed);
+                p.state.store(REFUSED, Release);
+                count(REFUSED_CHANGED, 1);
+            }
+        }
+        ready = keep;
+    }
     if ready.is_empty() {
         return;
     }
@@ -1639,14 +2256,17 @@ fn patch_queued() {
             continue;
         };
         // Not written: no thread can take an int3 there.
-        if r.int3 && done.is_err() {
+        if r.trap() != 0 && done.is_err() {
             p.int3.store(0, Release);
         }
         match done {
             Ok(()) => {
                 p.state.store(DONE, Release);
-                kept.push((r.at, r.old[..r.len].to_vec()));
+                kept.push(r.kept());
                 count(PATCHED, 1);
+                if r.site != 0 {
+                    count(BEFORE, 1);
+                }
                 if r.int3 {
                     count(INT3_PLACES, 1);
                     INT3_ALL.fetch_add(1, Relaxed);
@@ -1658,6 +2278,10 @@ fn patch_queued() {
                 }
             }
             Err(Refusal::Busy) if p.tries.fetch_add(1, Relaxed) < TRIES => {
+                count(RETRIED, 1);
+                QUEUED_NOW.fetch_add(1, Relaxed);
+            }
+            Err(Refusal::Changed) if collided_on() && p.tries.fetch_add(1, Relaxed) < TRIES => {
                 count(RETRIED, 1);
                 QUEUED_NOW.fetch_add(1, Relaxed);
             }
@@ -1712,6 +2336,7 @@ pub(crate) fn sweep() {
         patch_queued();
     }
     super::int3probe::tick();
+    super::allocs::tick();
     super::pagecensus::note_hot();
     let Some(t) = tables() else {
         return;
@@ -1729,6 +2354,7 @@ pub(crate) fn sweep() {
         let at = std::time::Instant::now();
         lines += taken.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
         bytes += crate::watch::hooked_lines(views, taken);
+        super::homes::ever_stub(views, taken);
         tell_ns += at.elapsed().as_nanos() as u64;
     };
     let pending = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1782,6 +2408,10 @@ pub(crate) fn sweep() {
         tell(views, taken);
     }
     let direct = direct_on();
+    let verify = direct && verify_every() != 0;
+    if verify {
+        verify_doubts(t);
+    }
     for (i, slot) in t.slots[..USED.load(Acquire) as usize].iter().enumerate().skip(1) {
         if slot.lines.iter().all(|w| w.load(Relaxed) == 0) {
             continue;
@@ -1793,6 +2423,12 @@ pub(crate) fn sweep() {
         let at = std::time::Instant::now();
         let views = crate::inplace::pages_of(slot.block.load(Relaxed) * BLOCK);
         views_ns += at.elapsed().as_nanos() as u64;
+        if verify && had_home {
+            verify_taken(i, slot, &taken);
+        }
+        if shapes_on() {
+            count_shapes(slot, &taken, &views);
+        }
         if !views.is_empty() {
             if had_home {
                 count(DIRECT_SLOTS, 1);
@@ -2022,6 +2658,152 @@ mod tests {
     const ARITH: &[u64] = &[0, 1, 0x8d5];
 
     #[test]
+    fn counts_of_one_are_told_by_their_shape() {
+        let is = |code: &[u8]| counts(code, &parse_with(code, false, false).unwrap());
+        // lock dec dword [rcx+10h]; lock inc dword [rax]; lock xadd [rcx+10h], eax; lock add dword [rcx], 1; lock sub dword [rcx], 1
+        assert!(is(&[0xf0, 0xff, 0x49, 0x10]));
+        assert!(is(&[0xf0, 0xff, 0x00]));
+        assert!(is(&[0xf0, 0x0f, 0xc1, 0x41, 0x10]));
+        assert!(is(&[0xf0, 0x83, 0x01, 0x01]));
+        assert!(is(&[0xf0, 0x83, 0x29, 0x01]));
+        // Not locked; a locked or; a locked add of 4; a plain store.
+        assert!(!is(&[0xff, 0x49, 0x10]));
+        assert!(!is(&[0xf0, 0x09, 0x01]));
+        assert!(!is(&[0xf0, 0x83, 0x01, 0x04]));
+        assert!(!is(&[0x89, 0x01]));
+    }
+
+    #[test]
+    fn marks_of_a_bit_or_two_are_told_by_their_shape() {
+        let is = |code: &[u8]| flags(code, &parse_with(code, false, false).unwrap());
+        // or byte [rcx+9eh], 2; and byte [rcx+11h], 0fbh; or dword [rcx+30h], 4 (83);
+        // and dword [rcx+30h], 0fffffffch (81); lock or [rcx], eax
+        assert!(is(&[0x80, 0x89, 0x9e, 0, 0, 0, 0x02]));
+        assert!(is(&[0x80, 0x61, 0x11, 0xfb]));
+        assert!(is(&[0x83, 0x49, 0x30, 0x04]));
+        assert!(is(&[0x81, 0x61, 0x30, 0xfc, 0xff, 0xff, 0xff]));
+        assert!(is(&[0xf0, 0x09, 0x01]));
+        // A plain or of a register; an and with nought; an and that keeps
+        // the low four bits; an add; a plain store.
+        assert!(!is(&[0x09, 0x01]));
+        assert!(!is(&[0x48, 0x83, 0x21, 0x00]));
+        assert!(!is(&[0x80, 0x21, 0x0f]));
+        assert!(!is(&[0x83, 0x01, 0x04]));
+        assert!(!is(&[0x89, 0x01]));
+    }
+
+    #[test]
+    fn pointer_and_count_updates_are_told_by_their_shape() {
+        let is = |code: &[u8]| updates(code, &parse_with(code, false, false).unwrap());
+        // and qword [rcx], 0; add [rcx+8], rax; sub [rcx+8], rax; inc dword [rcx+1ch]; add dword [rcx+1ch], 1
+        assert!(is(&[0x48, 0x83, 0x21, 0x00]));
+        assert!(is(&[0x48, 0x01, 0x41, 0x08]));
+        assert!(is(&[0x48, 0x29, 0x41, 0x08]));
+        assert!(is(&[0xff, 0x41, 0x1c]));
+        assert!(is(&[0x83, 0x41, 0x1c, 0x01]));
+        // A locked count; an and of 32 bits with nought; a 32-bit add of a
+        // register; an add of 4; a plain store.
+        assert!(!is(&[0xf0, 0xff, 0x41, 0x1c]));
+        assert!(!is(&[0x83, 0x21, 0x00]));
+        assert!(!is(&[0x01, 0x41, 0x08]));
+        assert!(!is(&[0x83, 0x41, 0x1c, 0x04]));
+        assert!(!is(&[0x89, 0x01]));
+    }
+
+    #[test]
+    fn more_forms_are_taken_when_asked() {
+        // vmovss [rcx+4ch], xmm1; vmovsd [rax], xmm0; vmovlps [rbx+54h], xmm0;
+        // vpextrw [rcx+rdx+28h], xmm0, 0; vpextrq [rax], xmm0, 1; movss [rcx], xmm0;
+        // movsd [rcx], xmm0; movhps [rcx+8], xmm0; lock cmpxchg [rcx+0ch], edx; cmpxchg [rcx], dl
+        let all: [(&[u8], usize); 10] = [
+            (&[0xc5, 0xfa, 0x11, 0x49, 0x4c], 4),
+            (&[0xc5, 0xfb, 0x11, 0x00], 8),
+            (&[0xc5, 0xf8, 0x13, 0x43, 0x54], 8),
+            (&[0xc4, 0xe3, 0x79, 0x15, 0x44, 0x11, 0x28, 0x00], 2),
+            (&[0xc4, 0xe3, 0xf9, 0x16, 0x00, 0x01], 8),
+            (&[0xf3, 0x0f, 0x11, 0x01], 4),
+            (&[0xf2, 0x0f, 0x11, 0x01], 8),
+            (&[0x0f, 0x17, 0x41, 0x08], 8),
+            (&[0xf0, 0x0f, 0xb1, 0x51, 0x0c], 4),
+            (&[0x0f, 0xb0, 0x11], 1),
+        ];
+        for (code, size) in all {
+            assert!(parse_all(code, true, true, false).is_err(), "{code:02x?}");
+            let insn = parse_all(code, false, false, true).unwrap();
+            assert_eq!((insn.len, insn.size), (code.len(), size), "{code:02x?}");
+        }
+        // A compare-and-exchange keeps rax out of the stub's scratch; its
+        // constant goes along in the replay.
+        let insn = parse_all(all[8].0, false, false, true).unwrap();
+        assert!(insn.rax && !scratch(&insn).contains(&0) && !scratch(&insn).contains(&2));
+        let insn = parse_all(all[3].0, false, false, true).unwrap();
+        assert_eq!(replay(all[3].0, &insn, 3), [0xc4, 0xe3, 0x79, 0x15, 0x03, 0x00]);
+        // A register form is not a store.
+        assert!(parse_all(&[0xc4, 0xe3, 0x79, 0x16, 0xc0, 0x01], false, false, true).is_err());
+    }
+
+    #[test]
+    fn ymm_stores_are_taken_when_asked() {
+        // vmovdqu [rax], ymm0; vmovdqu [rcx+r9-40h], ymm1
+        for code in [&[0xc5, 0xfe, 0x7f, 0x00][..], &[0xc4, 0xa1, 0x7e, 0x7f, 0x4c, 0x09, 0xc0][..]] {
+            assert_eq!(parse_with(code, false, false).err(), Some(Refusal::Wide));
+            let insn = parse_with(code, true, false).unwrap();
+            assert_eq!((insn.len, insn.size), (code.len(), 32));
+        }
+        // The 16-byte form is as it was.
+        assert_eq!(parse_with(&[0xc5, 0xfa, 0x7f, 0x00], true, false).unwrap().size, 16);
+        // vmovd [r9], xmm0; vmovq [rdx], xmm0; movq [rax], xmm1 (66 REX.W 0F 7E);
+        // movq [rcx], xmm0 (66 0F D6); setne [rcx+35h]
+        for (code, size) in [
+            (&[0xc4, 0xc1, 0x79, 0x7e, 0x01][..], 4),
+            (&[0xc5, 0xf9, 0xd6, 0x02][..], 8),
+            (&[0x66, 0x48, 0x0f, 0x7e, 0x08][..], 8),
+            (&[0x66, 0x0f, 0xd6, 0x01][..], 8),
+            (&[0x0f, 0x95, 0x41, 0x35][..], 1),
+        ] {
+            assert_eq!(parse_with(code, false, false).err(), Some(Refusal::Form));
+            let insn = parse_with(code, false, true).unwrap();
+            assert_eq!((insn.len, insn.size), (code.len(), size));
+            assert_eq!(insn.reg, None);
+        }
+        // A load of the same opcode (vmovq xmm0, [rdx]: F3 0F 7E) is not a store.
+        assert_eq!(parse_with(&[0xc5, 0xfa, 0x7e, 0x02], false, true).err(), Some(Refusal::Form));
+        assert_eq!(parse_with(&[0xf3, 0x0f, 0x7e, 0x02], false, true).err(), Some(Refusal::Form));
+    }
+
+    #[test]
+    fn a_batch_is_settled() {
+        let r = |at: usize, len: usize, cave: Option<usize>, covers: &[usize]| Ready {
+            place: None,
+            at,
+            len,
+            old: [0; 16],
+            stub: 0,
+            cave,
+            span: !covers.is_empty() || (cave.is_none() && len == 6),
+            int3: false,
+            covers: covers.to_vec(),
+            site: 0,
+            trap: 0,
+        };
+        // A span over a later store queued with it holds it, whichever came first.
+        assert_eq!(settle(&[r(0x1004, 3, Some(0x1040), &[]), r(0x1000, 7, None, &[0x1004])]), vec![Fate::Covered, Fate::Keep]);
+        assert_eq!(settle(&[r(0x1000, 7, None, &[0x1004]), r(0x1004, 3, Some(0x1040), &[])]), vec![Fate::Keep, Fate::Covered]);
+        // A place inside a span that is not one of its stores waits a batch.
+        assert_eq!(settle(&[r(0x1000, 6, None, &[]), r(0x1003, 5, None, &[])]), vec![Fate::Keep, Fate::Again]);
+        // A held span holds nothing: the store after it is patched itself.
+        assert_eq!(
+            settle(&[r(0x1000, 7, None, &[0x1004]), r(0x1004, 6, None, &[0x1007]), r(0x1007, 5, None, &[])]),
+            vec![Fate::Keep, Fate::Covered, Fate::Keep]
+        );
+        // A short jump's padding under a span's end gives way; one in a kept place waits.
+        assert_eq!(settle(&[r(0x1000, 3, Some(0x1012), &[]), r(0x1010, 6, None, &[])]), vec![Fate::Again, Fate::Keep]);
+        assert_eq!(settle(&[r(0x1000, 6, None, &[]), r(0x1010, 3, Some(0x1002), &[])]), vec![Fate::Keep, Fate::Again]);
+        // Apart: all kept.
+        assert_eq!(settle(&[r(0x1010, 5, None, &[]), r(0x1000, 5, None, &[])]), vec![Fate::Keep, Fate::Keep]);
+    }
+
+    #[test]
     fn moves_from_registers() {
         check("mov [rbx+0x100], rax", &[0x48, 0x89, 0x83, 0, 1, 0, 0], rbx, &[0], Some(RBX_AT + 0x100));
         check("mov [rcx], edx", &[0x89, 0x11], |s, m| s.gpr[1] = (m.title + 0x204) as u64, &[0], Some(0x204));
@@ -2096,6 +2878,42 @@ mod tests {
         check("lock xadd [rbx+0x68], rdx", &[0xf0, 0x48, 0x0f, 0xc1, 0x53, 0x68], rbx, ARITH, Some(RBX_AT + 0x68));
         check("xadd [rbx+0x70], cl", &[0x0f, 0xc0, 0x4b, 0x70], rbx, ARITH, Some(RBX_AT + 0x70));
         check("lock xadd [rax+8], r9", &[0xf0, 0x4c, 0x0f, 0xc1, 0x48, 0x08], |s, m| s.gpr[0] = (m.title + 0x7000) as u64, ARITH, Some(0x7008));
+    }
+
+    #[test]
+    fn compares_and_exchanges() {
+        // Not equal: rax takes the memory's value. Equal: the register is stored.
+        let equal = |at: usize, bytes: usize| {
+            move |s: &mut State, m: &Mem| {
+                s.gpr[3] = (m.title + RBX_AT) as u64;
+                fill_pattern(m);
+                let mut v = [0u8; 8];
+                // SAFETY: the test's own memory.
+                unsafe { std::ptr::copy_nonoverlapping((m.title + RBX_AT + at) as *const u8, v.as_mut_ptr(), bytes) };
+                s.gpr[0] = u64::from_le_bytes(v) | 0xffff_ffff_0000_0000 << (bytes.min(4) * 8 - 32);
+            }
+        };
+        check("lock cmpxchg [rbx+0xc], edx", &[0xf0, 0x0f, 0xb1, 0x53, 0x0c], rbx, ARITH, Some(RBX_AT + 0xc));
+        check("lock cmpxchg [rbx+0xc], edx (equal)", &[0xf0, 0x0f, 0xb1, 0x53, 0x0c], equal(0xc, 4), ARITH, Some(RBX_AT + 0xc));
+        check("lock cmpxchg [rbx+0x18], rsi", &[0xf0, 0x48, 0x0f, 0xb1, 0x73, 0x18], rbx, ARITH, Some(RBX_AT + 0x18));
+        check("lock cmpxchg [rbx+0x18], rsi (equal)", &[0xf0, 0x48, 0x0f, 0xb1, 0x73, 0x18], equal(0x18, 8), ARITH, Some(RBX_AT + 0x18));
+        check("cmpxchg [rbx+0x21], dl", &[0x0f, 0xb0, 0x53, 0x21], rbx, ARITH, Some(RBX_AT + 0x21));
+        check("lock cmpxchg [rax+8], edx", &[0xf0, 0x0f, 0xb1, 0x50, 0x08], |s, m| s.gpr[0] = (m.title + 0x7000) as u64, ARITH, Some(0x7008));
+    }
+
+    #[test]
+    fn floats_and_parts_of_vectors() {
+        let base = |s: &mut State, m: &Mem| s.gpr[3] = (m.title + 0x8000) as u64;
+        check("vmovss [rbx+0x4c], xmm1", &[0xc5, 0xfa, 0x11, 0x4b, 0x4c], base, &[0], Some(0x804c));
+        check("vmovsd [rbx+0x50], xmm9", &[0xc5, 0x7b, 0x11, 0x4b, 0x50], base, &[0], Some(0x8050));
+        check("vmovlps [rbx+0x54], xmm1", &[0xc5, 0xf8, 0x13, 0x4b, 0x54], base, &[0], Some(0x8054));
+        check("vmovhps [rbx+0x60], xmm1", &[0xc5, 0xf8, 0x17, 0x4b, 0x60], base, &[0], Some(0x8060));
+        check("vpextrw [rbx+rdx+0x28], xmm1, 3", &[0xc4, 0xe3, 0x79, 0x15, 0x4c, 0x13, 0x28, 0x03], |s, m| { s.gpr[3] = (m.title + 0x8000) as u64; s.gpr[2] = 0x40; }, &[0], Some(0x8068));
+        check("vpextrq [rbx+0x70], xmm1, 1", &[0xc4, 0xe3, 0xf9, 0x16, 0x4b, 0x70, 0x01], base, &[0], Some(0x8070));
+        check("vextractps [rbx+0x78], xmm1, 2", &[0xc4, 0xe3, 0x79, 0x17, 0x4b, 0x78, 0x02], base, &[0], Some(0x8078));
+        check("movss [rbx+0x80], xmm1", &[0xf3, 0x0f, 0x11, 0x8b, 0x80, 0, 0, 0], base, &[0], Some(0x8080));
+        check("movsd [rbx+0x88], xmm9", &[0xf2, 0x44, 0x0f, 0x11, 0x8b, 0x88, 0, 0, 0], base, &[0], Some(0x8088));
+        check("movhps [rbx+0x90], xmm1", &[0x0f, 0x17, 0x8b, 0x90, 0, 0, 0], base, &[0], Some(0x8090));
     }
 
     #[test]
@@ -2198,11 +3016,11 @@ mod tests {
         assert_eq!(refused(&[0x40, 0x88, 0x23]), Some(Refusal::StackRegister));
         assert_eq!(refused(&[0x48, 0x89, 0x23]), Some(Refusal::StackRegister));
         assert_eq!(refused(&[0x48, 0x89, 0xd8]), Some(Refusal::Form));
-        assert_eq!(refused(&[0x48, 0x0f, 0xb1, 0x0b]), Some(Refusal::Form));
+        assert_eq!(parse_with(&[0x48, 0x0f, 0xb1, 0x0b], false, false).err(), Some(Refusal::Form));
         assert_eq!(refused(&[0x48, 0x87, 0x0b]), Some(Refusal::Form));
         assert_eq!(refused(&[0x65, 0x48, 0x89, 0x03]), Some(Refusal::Form));
         assert_eq!(refused(&[0x48, 0x8b, 0x03]), Some(Refusal::Form));
-        assert_eq!(refused(&[0xf2, 0x0f, 0x11, 0x03]), Some(Refusal::Form));
+        assert_eq!(parse_with(&[0xf2, 0x0f, 0x11, 0x03], false, false).err(), Some(Refusal::Form));
         assert_eq!(refused(&[0x83, 0x7b, 0x08, 0x01]), Some(Refusal::Form), "cmp stores nothing");
         // `mov [rbx], ah` names rax, not the stack pointer.
         assert_eq!(parse(&[0x88, 0x23]).map(|i| i.reg), Ok(Some(0)));

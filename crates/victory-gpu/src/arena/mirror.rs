@@ -4327,6 +4327,19 @@ pub(crate) fn line(frames: f64) {
         #[cfg(feature = "diagnostics")]
         {
             let [opened, own, changed, uncoverable, remapped, reguarded, still] = crate::watch::due_why().map(per);
+            let by = crate::watch::opened_by().map(per);
+            if crate::watch::ds_quiet_on() {
+                tracing::info!(
+                    "arena due blocks left out, opened for a DirectStorage write that fills their home itself (VICTORY_ARENA_DS_QUIET): {:.1} a frame",
+                    per(crate::watch::ds_quiet())
+                );
+            }
+            let at: Vec<String> = crate::watch::opened_at_lines().into_iter().map(|(place, n)| format!("{place} {:.1}", per(n))).collect();
+            tracing::info!("arena due blocks from ranges opened by ourselves, by the line that asked, a frame (VICTORY_ARENA_COVER_STATS=1): {at:?}");
+            tracing::info!(
+                "arena due blocks newly due by a write, by who said so, a frame (VICTORY_ARENA_COVER_STATS=1): {:.1} a write fault opening the block, {:.1} one opening a hot page, {:.1} a store put beside, {:.1} told written beside, {:.1} told written beside by parts, {:.1} a range opened by ourselves, {:.1} guards taken off",
+                by[0], by[1], by[2], by[3], by[4], by[5], by[6]
+            );
             tracing::info!(
                 "arena due blocks by why, a frame (VICTORY_ARENA_COVER_STATS=1): newly due {opened:.1} by a write opening a guarded                  view of their page, {own:.1} by a write fault at the arena's own address, {changed:.1} because their views changed                  (seen at the cover), {uncoverable:.1} with a view that could not be made read-only, {remapped:.1} remapped (the                  title's mapping calls), {reguarded:.1} guarded again; {still:.1} noted again, a view still open"
             );

@@ -281,6 +281,10 @@ pub fn allocated(at: u64, len: u64, access: u8, heap: u8) {
         return;
     };
     let access = access & 3;
+    // (`VICTORY_POOL_ALLOCS`: the piece, by its heap and declared access.)
+    if crate::arena::allocs::on() {
+        crate::arena::allocs::allocated(heap.min(15) << 4 | access, at as usize, len as usize, [0; crate::arena::allocs::DEEP]);
+    }
     let mut map = MAP.write().unwrap_or_else(|e| e.into_inner());
     clear(&mut map, at, end);
     map.insert(at, Entry { end, access, heap, id: new_id(), owner: 0, demoted: false });
@@ -298,6 +302,9 @@ pub fn allocated_unknown(at: u64, len: u64) {
         return;
     };
     count(c::UNKNOWN_ALLOCS, 1);
+    if crate::arena::allocs::on() {
+        crate::arena::allocs::allocated(crate::arena::allocs::UNKNOWN, at as usize, len as usize, [0; crate::arena::allocs::DEEP]);
+    }
     if !any_in(&LIVE, at, end) {
         return;
     }
@@ -310,6 +317,9 @@ pub fn allocated_unknown(at: u64, len: u64) {
 /// The title frees the allocation that begins at `at` (through one of the
 /// heaps' frees).
 pub fn freed(at: u64) {
+    if crate::arena::allocs::on() {
+        crate::arena::allocs::freed(at as usize);
+    }
     if at == 0 || !any_in(&LIVE, at, at + 1) {
         return;
     }

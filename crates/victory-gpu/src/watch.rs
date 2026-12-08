@@ -2427,13 +2427,109 @@ static ARENA_COVERS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
 
 /// `block` may be written through a view of its page from now on: if it is
 /// the arena's, it is noted at every asking until no view is writable.
+///
+/// `by`: who says so, for [`OPENED_BY`]: a write fault that opens the block
+/// (0) or one of its hot pages (1); a store put beside (2), told written
+/// beside (3) or by its parts (4); a range opened by ourselves (5); guards
+/// taken off (6).
 #[inline]
-fn arena_due(block: usize) {
+fn arena_due_by(block: usize, by: usize) {
     // (Not a block over a page read in place, `crate::arena::homes`'s
     // `alias_in_place`: the card reads title memory there.)
     if crate::arena::holds_block(block) && !crate::arena::homes::block_in_place(block) {
+        #[cfg(feature = "diagnostics")]
+        if !ARENA_DUE.any(block, block + 1) && crate::arena::mirror::stats_on() {
+            OPENED_BY[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // ([`ds_quiet_on`]: a block not due yet, opened for a write that puts
+        // its bytes into the page's home itself.)
+        let quiet = by == 5
+            && ds_quiet_on()
+            && crate::arena::homes::homes_have_it()
+            && crate::inplace::page_at(block * BLOCK).is_some_and(|(section, offset)| crate::arena::homes::has_home(section, offset));
+        if !quiet {
+            ARENA_DS_ONLY.clear(block);
+        } else if !ARENA_DUE.any(block, block + 1) {
+            ARENA_DS_ONLY.set(block);
+        }
         due_because(block, DUE_OPENED);
     }
+}
+
+/// `VICTORY_ARENA_DS_QUIET=1` (off by default): an arena block made due only
+/// because we opened a view of its page for a DirectStorage write that puts
+/// its bytes into the page's home itself (`crate::arena::homes`'s
+/// `DsScope`) is not sent whole: it stays due, so its views are guarded
+/// again at a sweep after the write, but nothing is noted for it.
+///
+/// Why: with the title's stores hooked, these were the blocks still made
+/// due by a write (90 to 146 a frame while turning in the city, and 160 to
+/// 220 more noted again at each submission while the read held the view
+/// open): 64 KiB each sent to a home that has the bytes already, and the
+/// write's own range is told by its notices all the same.
+///
+/// shortcut: a store of the title's through such a view while it is open,
+/// at a place the hooks have not taken, is not seen (it was sent with the
+/// whole block before).
+pub(crate) fn ds_quiet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_DS_QUIET"))
+}
+
+/// Arena blocks due for [`ds_quiet_on`]'s reason alone.
+static ARENA_DS_ONLY: Bits = Bits::new();
+/// Since the last call: askings that left such a block out.
+static DS_QUIET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ds_quiet() -> u64 {
+    DS_QUIET.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Since the last line, with `VICTORY_ARENA_COVER_STATS=1` (diagnostics
+/// builds): the blocks [`arena_due_by`] made due that were not, by who said so.
+#[cfg(feature = "diagnostics")]
+static OPENED_BY: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the last line, with `VICTORY_ARENA_COVER_STATS=1`: the blocks made
+/// due by a range opened by ourselves ([`open`]), by the line that asked.
+#[cfg(feature = "diagnostics")]
+static OPENED_AT: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64); 24] =
+    [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0)) }; 24];
+
+#[cfg(feature = "diagnostics")]
+fn opened_at(caller: &'static std::panic::Location<'static>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let line = std::ptr::from_ref(caller) as usize;
+    for (at, n) in &OPENED_AT {
+        let had = at.load(Relaxed);
+        if had == line || (had == 0 && at.compare_exchange(0, line, Relaxed, Relaxed).map_or_else(|now| now == line, |_| true)) {
+            n.fetch_add(1, Relaxed);
+            return;
+        }
+    }
+}
+
+/// [`OPENED_AT`] since the last call: the places that asked and their counts.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn opened_at_lines() -> Vec<(String, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    OPENED_AT
+        .iter()
+        .map(|(at, n)| (at.load(Relaxed), n.swap(0, Relaxed)))
+        .filter(|&(at, n)| at != 0 && n != 0)
+        .map(|(at, n)| {
+            // SAFETY: the address of a `Location` the compiler made, kept for the process.
+            let l = unsafe { &*(at as *const std::panic::Location<'static>) };
+            (format!("{}:{}", l.file(), l.line()), n)
+        })
+        .collect()
+}
+
+/// [`OPENED_BY`] since the last call, for the arena cover line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn opened_by() -> [u64; 7] {
+    std::array::from_fn(|i| OPENED_BY[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The arena's `block` is read from its home again
@@ -2472,6 +2568,11 @@ fn due_because(block: usize, why: usize) {
         DUE_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let _ = why;
+    // (Any reason but our own opening, [`arena_due_by`], or a remap,
+    // [`arena_views_mapped`] and the cover that follows it, and it is sent.)
+    if why != DUE_OPENED && why != DUE_STILL_OPEN && !(why == DUE_VIEWS_CHANGED && remap_quiet_on()) {
+        ARENA_DS_ONLY.clear(block);
+    }
     ARENA_DUE.set(block);
 }
 
@@ -2520,6 +2621,14 @@ fn arena_due_noted(first: usize, last: usize) {
                 ARENA_FAULTED.clear(block);
             } else {
                 due_because(block, DUE_STILL_OPEN);
+            }
+            // ([`ds_quiet_on`]: its home has the bytes.)
+            if ARENA_DS_ONLY.any(block, block + 1) {
+                if closed {
+                    ARENA_DS_ONLY.clear(block);
+                }
+                DS_QUIET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
             }
             noted.push(block);
         }
@@ -2613,6 +2722,14 @@ fn arena_cover(first: usize, last: usize) {
             let _ = ARENA_DUE.take(block);
             continue;
         }
+        // ([`no_cover_on`]: a page at home is left as it is, and not due.)
+        if no_cover_on()
+            && crate::inplace::page_at(block * BLOCK).is_some_and(|(section, offset)| crate::arena::homes::has_home(section, offset))
+        {
+            let _ = ARENA_DUE.take(block);
+            ARENA_DS_ONLY.clear(block);
+            continue;
+        }
         let views = crate::inplace::pages_of(block * BLOCK);
         let outside: Vec<usize> = views.iter().map(|&view| view / BLOCK).filter(|&view| !crate::arena::holds_block(view)).collect();
         if outside.is_empty() {
@@ -2660,6 +2777,17 @@ fn arena_cover(first: usize, last: usize) {
     for (count, n) in ARENA_COVERS.iter().zip(counts) {
         count.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// `VICTORY_ARENA_NO_COVER=1` (off by default; a measurement, not safe):
+/// the title's other views of an arena page that has a home on the card are
+/// not made read-only again at a sweep, and its block is not due. What the
+/// cover costs on the submitting thread is what a run with it gains; a store
+/// at a place the hooks have not taken is lost, and no new place is found
+/// there (a place is found by its guard fault).
+fn no_cover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_NO_COVER") && crate::arena::hooks::on() && crate::arena::homes::direct_on())
 }
 
 /// `VICTORY_ARENA_HOT=1` (off unless asked for): 4 KiB pages of the title's
@@ -2998,10 +3126,10 @@ fn open_unlocked(block: usize) -> bool {
     for &other in &others {
         TOLD.set(other);
         BESIDE.set(other);
-        arena_due(other);
+        arena_due_by(other, 0);
     }
     BESIDE.set(block);
-    arena_due(block);
+    arena_due_by(block, 0);
     for &other in &others {
         PUBLISHED.clear(other);
     }
@@ -3226,7 +3354,7 @@ fn open_page(at: usize) -> bool {
     let mask = if whole { WHOLE } else { mask };
     open.insert(block, (mask, std::time::Instant::now()));
     // Told as written before the page can be.
-    arena_due(block);
+    arena_due_by(block, 1);
     PUBLISHED.clear(block);
     let (from, len) = if whole { (block * BLOCK, BLOCK) } else { (at / KERNEL_PAGE * KERNEL_PAGE, KERNEL_PAGE) };
     #[cfg(feature = "diagnostics")]
@@ -3375,7 +3503,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, stored: Option<(usize, usize
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
         if !lines {
-            arena_due(view / BLOCK);
+            arena_due_by(view / BLOCK, 2);
         }
     }
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -3413,7 +3541,7 @@ pub(crate) fn written_beside(at: usize) {
     let views = views_of_block(at, crate::inplace::pages_of);
     for &view in &views {
         BESIDE.set(view / BLOCK);
-        arena_due(view / BLOCK);
+        arena_due_by(view / BLOCK, 3);
     }
     for view in views {
         PUBLISHED.clear(view / BLOCK);
@@ -3437,7 +3565,7 @@ pub(crate) fn written_beside_parts(at: usize, parts: u16) {
         }
     }
     for &view in &views {
-        arena_due(view / BLOCK);
+        arena_due_by(view / BLOCK, 4);
     }
 }
 
@@ -4645,6 +4773,31 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
+    // A title allocation made whole in the card's memory
+    // (`VICTORY_CARD_WC_POOL`) is one mapping of ours for the process's
+    // life, never remapped: what Windows says of it is asked once and kept.
+    // Asked each time, the same four blocks of it cost 3-7 ms a call on the
+    // recording threads when the view turns (the question waits for the
+    // address space's lock, which the title's remaps hold; about 5 a frame,
+    // from `memory::Memory::possible` at an indirect draw's bind).
+    // `VICTORY_WHOLE_VIEW_ASK=1` asks every time, as before.
+    let mut known = known;
+    #[cfg(windows)]
+    if !known && crate::cardpool::whole_holds(start as u64, (end - start) as u64) && !crate::asked_for!("VICTORY_WHOLE_VIEW_ASK") {
+        static KEPT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let view = match KEPT.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => {
+                let view = is_view(start, end);
+                KEPT.store(1 + u8::from(view), std::sync::atomic::Ordering::Relaxed);
+                view
+            }
+            kept => kept == 2,
+        };
+        if !view {
+            return None;
+        }
+        known = true;
+    }
     if !known && !is_view(start, end) {
         return None;
     }
@@ -5191,7 +5344,10 @@ fn uncommitted_end(block: usize) -> usize {
 /// or is ours, `crate::host::copy_mapped`, goes through one view): they are
 /// clean no longer, whether they are opened as well ([`open_one_view`]) or
 /// not.
+#[track_caller]
 fn open(g: &mut Guards, start: usize, end: usize) -> usize {
+    #[cfg(feature = "diagnostics")]
+    let caller = std::panic::Location::caller();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
@@ -5205,7 +5361,11 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
             g.unalias(block);
             for other in crate::inplace::pages_of(block * BLOCK) {
                 let other = other / BLOCK;
-                arena_due(other);
+                #[cfg(feature = "diagnostics")]
+                if crate::arena::mirror::stats_on() && crate::arena::holds_block(other) && !ARENA_DUE.any(other, other + 1) {
+                    opened_at(caller);
+                }
+                arena_due_by(other, 5);
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
@@ -5236,7 +5396,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
     for &block in blocks {
         // (A trip-wire's block opened by our own write: written.)
         trip_note(block, block + 1);
-        arena_due(block);
+        arena_due_by(block, 6);
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
@@ -5382,6 +5542,20 @@ pub struct KernelWrite(
 /// are opened first and held open until then (counted as the caller's).
 #[track_caller]
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    kernel_writing_as(at, len, true)
+}
+
+/// As [`kernel_writing`], for a write that goes into the pages of a view the
+/// runtime keeps in its books alone, through a view of its own
+/// (`VICTORY_SOFT_VIEWS`): the title's view is not made a mapping of the
+/// host's for it.
+#[track_caller]
+pub fn kernel_writing_in_books(at: usize, len: usize) -> KernelWrite {
+    kernel_writing_as(at, len, false)
+}
+
+#[track_caller]
+fn kernel_writing_as(at: usize, len: usize, real: bool) -> KernelWrite {
     // Before anything else: the kernel's write must find them open.
     let held = crate::arena::probe::hold(at, len);
     // (Pages the title views' read probe sampled there: opened, left out.)
@@ -5395,7 +5569,9 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         crate::copycount::noted_write("file reads", at as u64, len as u64);
     }
     // The kernel's write does not fault into the handler.
-    materialize(at, len);
+    if real {
+        materialize(at, len);
+    }
     crate::land::lazy::settle(at, len);
     crate::readback::settle(at, len, crate::readback::Who::Kernel);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -5604,10 +5780,37 @@ fn arena_views_mapped(ranges: &[(usize, usize)]) {
             if crate::arena::homes::block_in_place(block) {
                 continue;
             }
+            // ([`remap_quiet_on`]: not due yet, or due for such a reason alone.)
+            let quiet = remap_quiet_on()
+                && (!ARENA_DUE.any(block, block + 1) || ARENA_DS_ONLY.any(block, block + 1))
+                && crate::inplace::page_at(block * BLOCK).is_some_and(|(section, offset)| crate::arena::homes::has_home(section, offset));
             due_because(block, DUE_REMAPPED);
+            if quiet {
+                ARENA_DS_ONLY.set(block);
+            }
             ARENA_COVER.set(block);
         }
     }
+}
+
+/// `VICTORY_ARENA_REMAP_QUIET=1` (off by default; with the arena hooks and
+/// `VICTORY_ARENA_DIRECT_WRITES`): an arena block made due only because the
+/// title mapped its page at another address, the page having a home on the
+/// card, is not sent whole, as for [`ds_quiet_on`]: it stays due until its
+/// views are guarded again.
+///
+/// Why: with [`ds_quiet_on`] these were the blocks still sent (about 180 a
+/// frame made due by a remap while turning in the city, and most of the 290
+/// noted again while a streaming read held their view open). A remap moves
+/// no bytes of a page at home (a tile mapping), and what the title writes
+/// there next comes by DirectStorage into the home, or by a store the hooks
+/// took.
+///
+/// shortcut: a store of the title's through the new view before it is
+/// guarded, at a place the hooks have not taken, is not seen.
+pub(crate) fn remap_quiet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_REMAP_QUIET") && crate::arena::hooks::on() && crate::arena::homes::direct_on())
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -6152,10 +6355,52 @@ pub fn use_lazy_views(materialize: fn(usize, usize) -> bool) {
 /// not see: reads and writes through the kernel, protection changes, and
 /// questions to Windows about the pages. (A fault in title memory, the
 /// title's or ours, comes to [`install`]'s handler, which asks first.)
+#[track_caller]
 pub(crate) fn materialize(at: usize, len: usize) -> bool {
-    match soft() {
+    let made = match soft() {
         Some(soft) => (soft.materialize)(at, len.max(1)),
         None => LAZY_VIEWS.get().is_some_and(|f| f(at, len.max(1))),
+    };
+    if made && soft_who_on() {
+        soft_who(0, len, std::panic::Location::caller());
+    }
+    made
+}
+
+/// `VICTORY_SOFT_VIEWS_WHO=1` (off by default; a measurement, with
+/// `VICTORY_SOFT_VIEWS`): which of our code makes views kept in the books
+/// real ([`materialize`]), and which reads their bytes from the pages
+/// (`crate::host`'s `read_into`), by the place that asked; the busiest
+/// every 10 s.
+pub(crate) fn soft_who_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SOFT_VIEWS_WHO"))
+}
+
+/// [`soft_who_on`]: `by` made a view real (`kind` 0) or read `bytes` of
+/// such views from the pages (1).
+pub(crate) fn soft_who(kind: usize, bytes: usize, by: &'static std::panic::Location<'static>) {
+    type By = std::collections::HashMap<(usize, &'static str, u32), (u64, u64)>;
+    static BY: Mutex<Option<(By, std::time::Instant)>> = Mutex::new(None);
+    let mut g = BY.lock().unwrap_or_else(|e| e.into_inner());
+    let (by_place, since) = g.get_or_insert_with(|| (By::new(), std::time::Instant::now()));
+    let e = by_place.entry((kind, by.file(), by.line())).or_default();
+    e.0 += 1;
+    e.1 += bytes as u64;
+    if since.elapsed().as_secs() >= 10 {
+        let secs = since.elapsed().as_secs_f64();
+        let mut all: Vec<_> = by_place.iter().map(|(k, v)| (*k, *v)).collect();
+        all.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+        let rows: Vec<String> = all
+            .iter()
+            .take(16)
+            .map(|((kind, file, line), (n, bytes))| {
+                format!("{} {file}:{line} {:.0}/s {:.1} MB/s", ["made real by", "read from the pages by"][*kind], *n as f64 / secs, *bytes as f64 / secs / 1e6)
+            })
+            .collect();
+        tracing::info!("views in the books, by our code that needed them (VICTORY_SOFT_VIEWS_WHO): {}", rows.join("; "));
+        by_place.clear();
+        *since = std::time::Instant::now();
     }
 }
 

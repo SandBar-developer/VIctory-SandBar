@@ -85,10 +85,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes into big write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
-    // The title's page-mapping copies kept without Windows views (copies only: with the pool
-    // too, `1`, Series S city RT ran 11.4 fps against 12.3 and its worst hitches twice as long,
-    // 2026-12-04)
-    ("VICTORY_SOFT_VIEWS", "copies"),
+    // The title's views kept without Windows views until its CPU touches them: its page-mapping
+    // copies and its own mapping calls. (With the pool, `1`, Series S city RT ran 11.4 fps against
+    // 12.3 on 2026-12-04: DirectStorage's plain writes made 11,000 of those views real every 10 s.
+    // They go into the pages through the section's own view now, `VICTORY_DSTORAGE_IN_BOOKS`:
+    // Windows map and unmap calls 170-195 a frame -> 30-35, fps within noise, 2026-12-08.)
+    ("VICTORY_SOFT_VIEWS", "1"),
+    ("VICTORY_DSTORAGE_IN_BOOKS", "1"),
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
@@ -256,6 +259,38 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ARENA_LINE_NOTES", "1"),
     ("VICTORY_ARENA_LINE_REFRESH", "1"),
     ("VICTORY_ARENA_HOT", "1"),
+    // The places the hooks left to the guards, taken too (arena/hooks.rs,
+    // arena/spans.rs): places of one batch whose bytes meet settled before
+    // any is patched, spans in code with no unwind entry and in functions
+    // with a table's jump, 32-byte stores, `movd`/`movq`/`setcc` stores,
+    // spans that start before their store, and an `int3` where no jump
+    // fits. Guard faults at refused places 1,024 to 0.4 a frame turning in
+    // the city (RTX 3080, Series S, 2026-12-08), 1,200 to 5,300 traps a
+    // frame at the 12 places with an `int3`; the picture as before.
+    ("VICTORY_ARENA_HOOK_COLLIDED", "1"),
+    ("VICTORY_ARENA_HOOK_SPAN_LEAF", "1"),
+    ("VICTORY_ARENA_HOOK_SPAN_TABLES", "1"),
+    ("VICTORY_ARENA_HOOK_YMM", "1"),
+    ("VICTORY_ARENA_HOOK_FORMS", "1"),
+    ("VICTORY_ARENA_HOOK_SPAN_BEFORE", "1"),
+    ("VICTORY_ARENA_HOOK_INT3", "1"),
+    // More store forms hooked (scalar and partial vector stores, compare-and-exchange), and the
+    // site files read when an image loads (no patch batches while the world comes up)
+    ("VICTORY_ARENA_HOOK_MORE_FORMS", "1"),
+    ("VICTORY_ARENA_HOOK_CMPXCHG", "1"),
+    ("VICTORY_ARENA_HOOK_CACHE_AT_LOAD", "1"),
+    // The title's small CPU-only pieces kept off the 64 KiB pages its card reads (title 1.0.2.1,
+    // checked by hash; else nothing is changed): pages holding both kinds 4,229 -> 0, places
+    // hooked 1,861 -> 79 from empty site files, the hooks' sweep 1.3 -> 0.1 ms a frame, 2026-12-08
+    ("VICTORY_ARENA_SMALL_APART", "1"),
+    // With those: an arena block due only because we opened a view of its
+    // page for a DirectStorage write that fills the home itself, or because
+    // the title mapped its page elsewhere, is not sent whole (watch.rs).
+    // Blocks sent whole 543 to 327 a frame (35.6 to 21.4 MB); homes against
+    // title memory as before (1 in 16 DirectStorage copies compared: 2.2% of
+    // pages still differing after 100 ms against 1.8% without).
+    ("VICTORY_ARENA_DS_QUIET", "1"),
+    ("VICTORY_ARENA_REMAP_QUIET", "1"),
     // Texture read-backs into the card's memory tiled straight into it:
     // 14.4 to 15.7 fps, p99 138 to 120 ms (Series S), 13.8 to 14.5 (Series X).
     ("VICTORY_TEXBACK_CARD_DIRECT", "1"),

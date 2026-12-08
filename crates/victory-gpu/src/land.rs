@@ -215,6 +215,8 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// The timeline's names for a job of this pool and for the wait for a batch.
+    labels: (&'static str, &'static str),
 }
 
 struct State {
@@ -246,6 +248,12 @@ impl Pool {
             next: AtomicUsize::new(0),
             turn: Mutex::new(()),
             threads,
+            labels: match name {
+                "victory-under" => ("a job on the under threads (preludes, title bytes under writes)", "under threads: spread over threads"),
+                "victory-records" => ("a job on the record threads (the heaps' records)", "record threads: spread over threads"),
+                "victory-views" => ("a job on the view threads (descriptors)", "view threads: spread over threads"),
+                _ => ("a landing's job", "landing: spread over threads"),
+            },
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -283,7 +291,7 @@ impl Pool {
                 if i >= count {
                     break;
                 }
-                let working = crate::timeline::span("a landing's job");
+                let working = crate::timeline::span(self.labels.0);
                 // SAFETY: counted in `running`, so `each` has not returned.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
                 working.end();
@@ -309,7 +317,7 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let _spread = crate::timeline::span("landing: spread over threads");
+        let _spread = crate::timeline::span(self.labels.1);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.

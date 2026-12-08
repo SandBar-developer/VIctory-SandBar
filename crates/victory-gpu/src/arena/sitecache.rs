@@ -141,15 +141,91 @@ pub(crate) fn format_line(rva: u32, bytes: &[u8]) -> String {
     s
 }
 
+/// `VICTORY_ARENA_HOOK_CACHE_AT_LOAD=1` (off by default): an image's file is
+/// read when the image is first seen among the loaded ones, not at its first
+/// fault.
+///
+/// Why: an image whose first fault comes late (one of 210 known places had
+/// its first in one run of four) had all its places patched in the middle of
+/// play, with the threads stopped, where they could have gone with the batch
+/// made while loading.
+fn at_load_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && crate::switch::on("VICTORY_ARENA_HOOK_CACHE_AT_LOAD"))
+}
+
+/// The keys that have a file, read once ([`at_load_on`]).
+fn filed() -> &'static HashSet<u64> {
+    static KEYS: OnceLock<HashSet<u64>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let names = home().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+        names
+            .filter_map(|e| {
+                let name = e.file_name();
+                u64::from_str_radix(name.to_str()?.strip_suffix(".txt")?, 16).ok()
+            })
+            .collect()
+    })
+}
+
+/// The loaded images not looked at yet that have a file: base, size, key
+/// ([`at_load_on`]). At most twice a second; a list of the modules, and the
+/// headers of the new ones.
+fn loaded_with_files(images: &[Image]) -> Vec<(usize, usize, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    static LOOKED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    if filed().is_empty() || now < NEXT_MS.load(Relaxed) {
+        return Vec::new();
+    }
+    NEXT_MS.store(now + 500, Relaxed);
+    let mut modules = vec![std::ptr::null_mut(); 2048];
+    let mut bytes = 0u32;
+    // SAFETY: fills our own array with at most its size in bytes.
+    let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), (modules.len() * size_of::<usize>()) as u32, &mut bytes) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    modules.truncate(bytes as usize / size_of::<usize>());
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    let looked = looked.get_or_insert_with(HashSet::new);
+    let mut found = Vec::new();
+    for base in modules.into_iter().map(|m| m as usize) {
+        if !looked.insert(base) || images.iter().any(|i| i.base == base) {
+            continue;
+        }
+        let mut head = vec![0u8; 4096];
+        let n = super::hooks::read(base, &mut head);
+        if let Some((key, size)) = key_of(&head[..n])
+            && filed().contains(&key)
+        {
+            found.push((base, size, key));
+        }
+    }
+    found
+}
+
 /// Reads the files of images first met since the last batch, and queues
 /// their places (`super::hooks::queue_cached`). Called by the patch batch,
 /// before it takes the queue.
 pub(crate) fn take_new() {
-    if !on() || !HAS_NEW.swap(false, AcqRel) {
+    if !on() {
+        return;
+    }
+    let early = at_load_on();
+    if !HAS_NEW.swap(false, AcqRel) && !early {
         return;
     }
     let rips = std::mem::take(&mut *NEW.lock().unwrap_or_else(|e| e.into_inner()));
     let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if early {
+        for (base, size, key) in loaded_with_files(&images) {
+            read_image(&mut images, base, size, key, "at its load");
+        }
+    }
     for rip in rips {
         if images.iter().any(|i| rip.wrapping_sub(i.base) < i.size) {
             continue;
@@ -157,33 +233,38 @@ pub(crate) fn take_new() {
         let Some((base, size, key)) = image_of(rip) else {
             continue;
         };
-        let file = home().map(|d| d.join(format!("{key:016x}.txt")));
-        let (mut known, mut queued, mut stale) = (HashSet::new(), 0u32, 0u32);
-        if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
-            for (rva, bytes) in text.lines().filter_map(parse_line) {
-                if (rva as usize) >= size || !known.insert(rva) {
-                    continue;
-                }
-                if super::hooks::queue_cached(base + rva as usize, &bytes) {
-                    queued += 1;
-                } else {
-                    stale += 1;
-                }
+        read_image(&mut images, base, size, key, "at its first fault");
+    }
+}
+
+/// The file of the image at `base` read and its places queued.
+fn read_image(images: &mut Vec<Image>, base: usize, size: usize, key: u64, when: &str) {
+    let file = home().map(|d| d.join(format!("{key:016x}.txt")));
+    let (mut known, mut queued, mut stale) = (HashSet::new(), 0u32, 0u32);
+    if let Some(text) = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
+        for (rva, bytes) in text.lines().filter_map(parse_line) {
+            if (rva as usize) >= size || !known.insert(rva) {
+                continue;
+            }
+            if super::hooks::queue_cached(base + rva as usize, &bytes) {
+                queued += 1;
+            } else {
+                stale += 1;
             }
         }
-        tracing::info!(
-            "arena hook sites (VICTORY_ARENA_HOOK_CACHE) of the image at {base:#x}: {} known, {queued} queued now, {stale} not (bytes changed or patched); {}",
-            known.len(),
-            file.as_ref().map_or_else(|| "no folder to keep them in".to_owned(), |f| f.display().to_string()),
-        );
-        let n = SEEN_COUNT.load(Acquire);
-        if n < SEEN_MAX {
-            SEEN[n].0.store(base, Relaxed);
-            SEEN[n].1.store(size, Relaxed);
-            SEEN_COUNT.store(n + 1, Release);
-        }
-        images.push(Image { base, size, file, known });
     }
+    tracing::info!(
+        "arena hook sites (VICTORY_ARENA_HOOK_CACHE) of the image at {base:#x}, read {when}: {} known, {queued} queued now, {stale} not (bytes changed or patched); {}",
+        known.len(),
+        file.as_ref().map_or_else(|| "no folder to keep them in".to_owned(), |f| f.display().to_string()),
+    );
+    let n = SEEN_COUNT.load(Acquire);
+    if n < SEEN_MAX {
+        SEEN[n].0.store(base, Relaxed);
+        SEEN[n].1.store(size, Relaxed);
+        SEEN_COUNT.store(n + 1, Release);
+    }
+    images.push(Image { base, size, file, known });
 }
 
 /// Places patched by a batch: `(at, the instruction's bytes)`. Those not yet

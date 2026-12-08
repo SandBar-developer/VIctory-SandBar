@@ -2905,6 +2905,14 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
     result
 }
 
+/// Plain writes that went into the pages of a view in the books.
+static IN_BOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn in_books_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_IN_BOOKS").is_some_and(|v| v == "1"))
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -2925,10 +2933,26 @@ fn into_destination(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
-        let writing = victory_gpu::kernel_writing(request.destination as usize, len);
+        // `VICTORY_DSTORAGE_IN_BOOKS=1` (off by default, with
+        // `VICTORY_SOFT_VIEWS`): a destination in a view kept in the books
+        // alone is written through the section's own view of its pages, and
+        // the title's view stays in the books (it was made a mapping of the
+        // host's for every such write: 300-500 a second, 2026-12-08).
+        let in_books = if in_books_on() { super::xmem::soft_windows(request.destination as usize, len) } else { None };
+        let writing = match &in_books {
+            Some(_) => {
+                IN_BOOKS.fetch_add(1, Ordering::Relaxed);
+                victory_gpu::kernel_writing_in_books(request.destination as usize, len)
+            }
+            None => victory_gpu::kernel_writing(request.destination as usize, len),
+        };
+        // (Several views: through a scratch, below; `out` is not used then.)
+        let to = in_books.as_ref().filter(|w| w.len() == 1).map_or(request.destination.cast::<u8>(), |w| w[0].at());
+        let pieces = in_books.as_ref().filter(|w| w.len() > 1);
         // SAFETY: the title's destination holds `destination_size` bytes, at
-        // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        // least `len`, and nothing else writes it until completion; the
+        // section's view of the same pages holds as many and is held.
+        let out = unsafe { std::slice::from_raw_parts_mut(to, len) };
         // A destination in the card's memory (`victory_gpu::cardpool`): read
         // into a buffer of ours, then copied in. A file read straight into
         // the driver's mapping of the card's memory makes the kernel do I/O
@@ -2954,7 +2978,14 @@ fn into_destination(
         let scratch = homes && !in_card && victory_gpu::homes_under(request.destination as usize, len);
         #[cfg(not(windows))]
         let scratch = false;
-        let filled = if in_card || scratch {
+        let filled = if let Some(pieces) = pieces {
+            let mut between = Scratch::zeroed(len);
+            let got = fill(&mut between);
+            if let Ok(n) = got {
+                put_pieces(request.destination as usize, pieces, &between[..n.min(len)]);
+            }
+            got.map(drop)
+        } else if in_card || scratch {
             let mut between = Scratch::zeroed(len);
             let got = fill(&mut between);
             if let Ok(n) = got {
@@ -3047,6 +3078,26 @@ fn put_both(at: usize, out: &mut [u8], src: &[u8]) {
         #[cfg(windows)]
         victory_gpu::dstorage_plain_written(at + done, &src[done..done + n], true);
         done += n;
+    }
+}
+
+/// As [`put_both`], for a destination that views kept in the books alone
+/// show (`VICTORY_DSTORAGE_IN_BOOKS=1`): `src` goes into the pages through
+/// the sections' own views (`pieces`, in address order from title address
+/// `at`), and into the pages' homes on the card, a page at a time.
+fn put_pieces(at: usize, pieces: &[super::xmem::SoftWindow], src: &[u8]) {
+    let mut done = 0;
+    for piece in pieces {
+        let mut within = 0;
+        while within < piece.len() && done < src.len() {
+            let n = (PAGE - (at + done) % PAGE).min(piece.len() - within).min(src.len() - done);
+            // SAFETY: inside the piece, a held view of the section's.
+            unsafe { std::ptr::copy_nonoverlapping(src[done..].as_ptr(), piece.at().add(within), n) };
+            #[cfg(windows)]
+            victory_gpu::dstorage_plain_written(at + done, &src[done..done + n], true);
+            within += n;
+            done += n;
+        }
     }
 }
 

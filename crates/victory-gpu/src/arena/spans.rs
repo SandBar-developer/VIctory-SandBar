@@ -217,9 +217,17 @@ fn refused_mnemonic(m: Mnemonic) -> bool {
 /// The span from the store at `at`, whose bytes (and those after it) are
 /// `code`: instructions taken until it is [`MIN`] bytes or more.
 pub(crate) fn take(at: usize, code: &[u8]) -> Result<Span, Why> {
+    take_with(at, code, 0)
+}
+
+/// [`take`]; `must`: the offset in `code` of the store the span is for. Not
+/// 0: the span starts at instructions before it ([`find_before`]), of any
+/// kind taken, and goes on until it holds that store.
+pub(crate) fn take_with(at: usize, code: &[u8], must: usize) -> Result<Span, Why> {
     let mut dec = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE);
     let (mut off, mut pieces) = (0usize, Vec::new());
-    while off < MIN {
+    let mut held = must == 0;
+    while off < MIN || off <= must {
         if !dec.can_decode() {
             return Err(Why::Decode);
         }
@@ -251,9 +259,10 @@ pub(crate) fn take(at: usize, code: &[u8]) -> Result<Span, Why> {
         } else {
             Piece::Plain(n)
         };
-        if off == 0 && !matches!(piece, Piece::Store(_)) {
+        if off == must && !matches!(piece, Piece::Store(_)) {
             return Err(Why::Form);
         }
+        held |= off == must;
         pieces.push(piece);
         off += n;
         if piece.ends() {
@@ -274,6 +283,9 @@ pub(crate) fn take(at: usize, code: &[u8]) -> Result<Span, Why> {
     }
     if off > MAX {
         return Err(Why::TooLong);
+    }
+    if !held {
+        return Err(Why::Form);
     }
     Ok(Span { at, len: off, pieces })
 }
@@ -442,7 +454,7 @@ pub(crate) fn function(at: usize) -> Result<Arc<Function>, Why> {
     // SAFETY: looks the address up in the process's unwind tables.
     let found = unsafe { RtlLookupFunctionEntry(at as u64, &mut base, std::ptr::null_mut()) };
     if found.is_null() || base == 0 {
-        return Err(Why::NoFunction);
+        return if leaf_on() { leaf(at) } else { Err(Why::NoFunction) };
     }
     let base = base as usize;
     // SAFETY: the entry the lookup gave, in a table that stays while its image does.
@@ -474,8 +486,11 @@ pub(crate) fn function(at: usize) -> Result<Arc<Function>, Why> {
         Err(Why::Decode)
     } else {
         match scan(&frags, read_ours) {
-            Err(Why::Indirect) if tables_on() => scan_with(&frags, read_ours, true).map(|targets| {
+            Err(Why::Indirect) if tables_on() => scan_with(&frags, read_ours, true).map(|mut targets| {
                 TABLED.lock().unwrap_or_else(|e| e.into_inner()).insert(frags[0].0, base);
+                targets.extend(table_targets(&frags, &targets, base, read_ours));
+                targets.sort_unstable();
+                targets.dedup();
                 Arc::new(Function { frags, targets })
             }),
             other => other.map(|targets| Arc::new(Function { frags, targets })),
@@ -483,6 +498,118 @@ pub(crate) fn function(at: usize) -> Result<Arc<Function>, Why> {
     };
     functions.lock().unwrap_or_else(|e| e.into_inner()).insert(key, got.clone());
     got
+}
+
+/// `VICTORY_ARENA_HOOK_SPAN_LEAF=1` (off by default): a span in code with no
+/// entry in the unwind tables is taken when that code decodes whole.
+///
+/// Why: a leaf function (no call, no stack of its own) needs no entry, and
+/// the busiest places left to the guards while turning in the city were
+/// 4-byte stores in such code (about 250 guard faults a frame).
+///
+/// The code between the two entries around the place stands for its
+/// function ([`leaf`]): decoded from the end of the entry before to the
+/// start of the one after, with the place at the start of an instruction of
+/// that decoding. shortcut: bytes there that are not code (a table) may put
+/// the decoding out of step for the instructions after them; it is trusted
+/// to be in step again where it reaches the place as an instruction's start.
+fn leaf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_SPAN_LEAF"))
+}
+
+/// The most code between two entries taken as one leaf function's.
+const LEAF_MAX: usize = 64 << 10;
+
+/// The entries of the image at `base` (begin and end, RVAs), as its table
+/// orders them: by their begin.
+fn entries_of(read: &impl Fn(usize, &mut [u8]) -> usize, base: usize) -> Option<Vec<(u32, u32)>> {
+    let mut head = [0u8; 0x200];
+    let n = read(base, &mut head);
+    if n < 0x40 || head[..2] != *b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(head[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = pe + 24;
+    if opt + 144 > n || head[pe..pe + 4] != *b"PE\0\0" || head[opt..opt + 2] != [0x0b, 0x02] {
+        return None;
+    }
+    let (rva, size) = (
+        u32::from_le_bytes(head[opt + 136..opt + 140].try_into().unwrap()) as usize,
+        u32::from_le_bytes(head[opt + 140..opt + 144].try_into().unwrap()) as usize,
+    );
+    let mut table = vec![0u8; size / 12 * 12];
+    if read(base + rva, &mut table) != table.len() {
+        return None;
+    }
+    let w = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+    let out: Vec<(u32, u32)> = table.chunks_exact(12).map(|e| (w(e, 0), w(e, 4))).collect();
+    out.is_sorted_by_key(|e| e.0).then_some(out)
+}
+
+/// The code with no entry around `rva`: from the end of the entry before it
+/// to the start of the one after (`None`: in an entry, before the first,
+/// after the last, or over [`LEAF_MAX`]).
+pub(crate) fn gap(entries: &[(u32, u32)], rva: u32) -> Option<(u32, u32)> {
+    let next = entries.partition_point(|e| e.0 <= rva);
+    let (before, after) = (entries.get(next.checked_sub(1)?)?, entries.get(next)?);
+    (before.1 <= rva && after.0 > rva && (after.0 - before.1) as usize <= LEAF_MAX).then_some((before.1, after.0))
+}
+
+/// Whether a linear decoding of `[begin, end)` has an instruction start at `at`.
+pub(crate) fn starts_at(begin: usize, end: usize, at: usize, read: impl Fn(usize, &mut [u8]) -> usize) -> bool {
+    let mut code = vec![0u8; end - begin];
+    if read(begin, &mut code) != code.len() {
+        return false;
+    }
+    let mut dec = Decoder::with_ip(64, &code, begin as u64, DecoderOptions::NONE);
+    let mut ins = iced_x86::Instruction::default();
+    while dec.can_decode() && (dec.ip() as usize) < at {
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() {
+            return false;
+        }
+    }
+    dec.ip() as usize == at
+}
+
+/// The code with no entry that `at` is in, as a function ([`leaf_on`]).
+fn leaf(at: usize) -> Result<Arc<Function>, Why> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlPcToFileHeader;
+    static IMAGES: Mutex<Vec<(usize, Option<Arc<Vec<(u32, u32)>>>)>> = Mutex::new(Vec::new());
+    static LEAVES: Mutex<BTreeMap<usize, Result<Arc<Function>, Why>>> = Mutex::new(BTreeMap::new());
+    let mut base = std::ptr::null_mut();
+    // SAFETY: looks the address up among the loaded images.
+    unsafe { RtlPcToFileHeader(at as *const _, &mut base) };
+    let base = base as usize;
+    if base == 0 || at < base {
+        return Err(Why::NoFunction);
+    }
+    let entries = {
+        let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        match images.iter().find(|i| i.0 == base) {
+            Some(i) => i.1.clone(),
+            None => {
+                let e = entries_of(&read_ours, base).map(Arc::new);
+                images.push((base, e.clone()));
+                e
+            }
+        }
+    }
+    .ok_or(Why::NoFunction)?;
+    let rva = u32::try_from(at - base).map_err(|_| Why::NoFunction)?;
+    let (b, e) = gap(&entries, rva).ok_or(Why::NoFunction)?;
+    let (begin, end) = (base + b as usize, base + e as usize);
+    let known = LEAVES.lock().unwrap_or_else(|e| e.into_inner()).get(&begin).cloned();
+    let got = known.unwrap_or_else(|| {
+        let got = scan(&[(begin, end)], read_ours).map(|targets| Arc::new(Function { frags: vec![(begin, end)], targets }));
+        LEAVES.lock().unwrap_or_else(|e| e.into_inner()).insert(begin, got.clone());
+        got
+    })?;
+    if !starts_at(begin, end, at, read_ours) {
+        return Err(Why::Decode);
+    }
+    Ok(got)
 }
 
 /// `VICTORY_ARENA_HOOK_SPAN_TABLES=1` (off by default): a span in a function
@@ -493,6 +620,39 @@ pub(crate) fn function(at: usize) -> Result<Arc<Function>, Why> {
 fn tables_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_SPAN_TABLES"))
+}
+
+/// The most entries read of a table.
+const TABLE_MAX: usize = 1024;
+
+/// What the tables a function names hold as targets in it: at each address
+/// its code names RIP-relative (`named`; a table's start is taken with
+/// `lea`), the run of 4-byte entries that, added to the table's own address
+/// or to the image's base, land in the function (`frags`).
+///
+/// Why: [`referenced`] finds a target kept image-relative or whole, anywhere
+/// in the image. A table of offsets from its own start names its targets in
+/// neither way, and a span was taken with one in its middle (a run with
+/// `VICTORY_ARENA_HOOK_SPAN_TABLES=1` ended in an access violation in the
+/// title's code).
+pub(crate) fn table_targets(frags: &[(usize, usize)], named: &[usize], base: usize, read: impl Fn(usize, &mut [u8]) -> usize) -> Vec<usize> {
+    let inside = |a: usize| frags.iter().any(|&(b, e)| a >= b && a < e);
+    let mut out = Vec::new();
+    for &table in named {
+        for from in [table, base] {
+            for i in 0..TABLE_MAX {
+                let Some(v) = u32_at(&read, table + 4 * i) else {
+                    break;
+                };
+                let target = from.wrapping_add_signed(v as i32 as isize);
+                if !inside(target) {
+                    break;
+                }
+                out.push(target);
+            }
+        }
+    }
+    out
 }
 
 /// Functions scanned past an indirect jump ([`tables_on`]): their first
@@ -591,15 +751,95 @@ fn no_function(at: usize) -> bool {
 /// The span at the store `at` (`code`: its bytes and those after it), checked
 /// against its function.
 pub(crate) fn find(at: usize, code: &[u8]) -> Result<Span, Why> {
-    // What spans made before name: their branches are in their stubs now, no
-    // longer in the code a function is decoded from.
-    static MOVED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let span = take(at, code)?;
     let f = function(at)?;
+    admit(&span, code, &f)?;
+    Ok(span)
+}
+
+/// `VICTORY_ARENA_HOOK_SPAN_BEFORE=1` (off by default): a store too short
+/// for a jump whose span is refused (the instruction after it is jumped to,
+/// most often) is taken with the instructions before it instead.
+///
+/// Why: with every other kind of place taken, these were what was left to
+/// the guards while turning in the city (about 120 guard faults a frame at
+/// 15 places).
+///
+/// The span starts 1 to 4 instructions before the store, 5 bytes or more
+/// before it, and is checked as any other. The 5 bytes are what makes it
+/// safe for a thread that goes on at the store itself (one whose guard fault
+/// there is being handled while the place is patched): the jump is all
+/// before the store, the store's first byte is an `int3`, and our handler
+/// for those sends the thread to the store's own part of the stub.
+pub(crate) fn before_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ARENA_HOOK_SPAN_BEFORE"))
+}
+
+/// The starts of the last instructions before `at` (the nearest last) in a
+/// linear decoding of `[begin, at)`; `None`: `at` starts none.
+pub(crate) fn starts_before(begin: usize, at: usize, read: impl Fn(usize, &mut [u8]) -> usize) -> Option<Vec<usize>> {
+    let mut code = vec![0u8; at.checked_sub(begin)?];
+    if read(begin, &mut code) != code.len() {
+        return None;
+    }
+    let mut dec = Decoder::with_ip(64, &code, begin as u64, DecoderOptions::NONE);
+    let mut ins = iced_x86::Instruction::default();
+    let mut starts = std::collections::VecDeque::with_capacity(5);
+    while dec.can_decode() {
+        if starts.len() == 4 {
+            starts.pop_front();
+        }
+        starts.push_back(dec.ip() as usize);
+        dec.decode_out(&mut ins);
+        if ins.is_invalid() {
+            return None;
+        }
+    }
+    (dec.ip() as usize == at).then(|| starts.into())
+}
+
+/// The span for the store `at` that starts before it ([`before_on`]), with
+/// its bytes.
+pub(crate) fn find_before(at: usize) -> Result<(Span, [u8; 32]), Why> {
+    let f = function(at)?;
+    let &(begin, _) = f.frags.iter().find(|&&(b, e)| at >= b && at < e).ok_or(Why::NoFunction)?;
+    let starts = starts_before(begin, at, read_ours).ok_or(Why::Decode)?;
+    let mut why = Why::Form;
+    for &start in starts.iter().rev() {
+        let must = at - start;
+        if must < MIN {
+            continue;
+        }
+        if must >= MAX {
+            break;
+        }
+        let mut code = [0u8; 32];
+        let n = read_ours(start, &mut code);
+        match take_with(start, &code[..n], must).and_then(|span| admit(&span, &code[..n], &f).map(|()| span)) {
+            Ok(span) => return Ok((span, code)),
+            Err(w) => why = w,
+        }
+    }
+    Err(why)
+}
+
+/// `span` (its bytes `code`) checked against its function `f` and what the
+/// spans made before name, and what it names added to those: their branches
+/// are in their stubs now, no longer in the code a function is decoded from.
+fn admit(span: &Span, code: &[u8], f: &Function) -> Result<(), Why> {
+    static MOVED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let at = span.at;
     let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
-    check(&span, &f, &moved, no_function)?;
+    check(span, f, &moved, no_function)?;
     let tabled = TABLED.lock().unwrap_or_else(|e| e.into_inner()).get(&f.frags[0].0).copied();
     if let Some(base) = tabled {
+        // Its code decoded in one line may be out of step past a table kept
+        // among it: the span starts an instruction of that decoding, or is left.
+        let frag = f.frags.iter().find(|&&(b, e)| at >= b && at < e).copied();
+        if !frag.is_some_and(|(b, e)| starts_at(b, e, at, read_ours)) {
+            return Err(Why::Decode);
+        }
         let took = std::time::Instant::now();
         let held = referenced(base, span.at, span.len);
         tracing::info!(
@@ -623,7 +863,7 @@ pub(crate) fn find(at: usize, code: &[u8]) -> Result<Span, Why> {
         }
         off += p.len();
     }
-    Ok(span)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -632,10 +872,17 @@ pub(crate) fn find(at: usize, code: &[u8]) -> Result<Span, Why> {
 /// The stub of `span` (`code`: its bytes) placed at `to`: `None` if a target
 /// is out of reach.
 pub(crate) fn stub(code: &[u8], span: &Span, to: usize) -> Option<Vec<u8>> {
+    stub_at(code, span, to).map(|s| s.0)
+}
+
+/// [`stub`], and where in it each of the span's instructions starts.
+pub(crate) fn stub_at(code: &[u8], span: &Span, to: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+    let mut starts = Vec::with_capacity(span.pieces.len());
     let mut v: Vec<u8> = Vec::with_capacity(256 * span.pieces.len());
     let rel = |end: usize, target: usize| i32::try_from(target as i64 - end as i64).ok().map(i32::to_le_bytes);
     let mut off = 0;
     for &p in &span.pieces {
+        starts.push(v.len());
         let here = to + v.len();
         let from = span.at + off;
         match p {
@@ -684,7 +931,7 @@ pub(crate) fn stub(code: &[u8], span: &Span, to: usize) -> Option<Vec<u8>> {
         v.push(0xe9);
         v.extend(rel(here + 5, span.at + span.len)?);
     }
-    Some(v)
+    Some((v, starts))
 }
 
 #[cfg(test)]
@@ -773,6 +1020,72 @@ mod tests {
         if let Ok(f) = f {
             assert!(f.frags.iter().any(|&(b, e)| at >= b && at < e));
         }
+    }
+
+    #[test]
+    fn tables_name_their_targets() {
+        // A function at 0x1000..0x1100; a table at 0x2000 of offsets from
+        // itself, one at 0x2010 of offsets from the image's base (0x800).
+        let mut mem = vec![0u8; 0x2000];
+        let put = |mem: &mut Vec<u8>, at: usize, v: i32| mem[at - 0x1000..at - 0x1000 + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut mem, 0x2000, 0x1010 - 0x2000);
+        put(&mut mem, 0x2004, 0x1020 - 0x2000);
+        put(&mut mem, 0x2008, 0x7000_0000);
+        put(&mut mem, 0x2010, 0x1030 - 0x800);
+        put(&mut mem, 0x2014, 0);
+        let read = |at: usize, out: &mut [u8]| {
+            let n = out.len().min(mem.len().saturating_sub(at - 0x1000));
+            out[..n].copy_from_slice(&mem[at - 0x1000..at - 0x1000 + n]);
+            n
+        };
+        let frags = [(0x1000, 0x1100)];
+        assert_eq!(table_targets(&frags, &[0x2000], 0x800, read), vec![0x1010, 0x1020]);
+        assert_eq!(table_targets(&frags, &[0x2010], 0x800, read), vec![0x1030]);
+        assert_eq!(table_targets(&frags, &[0x2008], 0x800, read), vec![]);
+    }
+
+    #[test]
+    fn spans_from_before_are_taken() {
+        let at = 0x1000;
+        // mov rax, [rcx+10h]; add rax, 8 (8 bytes); mov [rsi], rax; then anything.
+        let code = [0x48, 0x8b, 0x41, 0x10, 0x48, 0x83, 0xc0, 0x08, 0x48, 0x89, 0x06, 0x90, 0x90];
+        let s = take_with(at, &code, 8).unwrap();
+        assert_eq!(s.pieces, vec![Piece::Plain(4), Piece::Plain(4), Piece::Store(3)]);
+        assert_eq!(s.len, 11);
+        // Not a store there; a jump before it; a store not at an instruction's start.
+        assert_eq!(take_with(at, &code, 4), Err(Why::Form));
+        assert_eq!(take_with(at, &[0xeb, 0x10, 0x90, 0x90, 0x90, 0x48, 0x89, 0x06], 5), Err(Why::Form));
+        assert_eq!(take_with(at, &code, 9), Err(Why::Form));
+        let mem = |a: usize, out: &mut [u8]| {
+            out.copy_from_slice(&code[a - at..a - at + out.len()]);
+            out.len()
+        };
+        assert_eq!(starts_before(at, at + 8, mem), Some(vec![at, at + 4]));
+        assert_eq!(starts_before(at, at + 9, mem), None);
+        // The store's part of the stub is told.
+        let (_, starts) = stub_at(&code, &s, 0x10_0000).unwrap();
+        assert_eq!(starts, vec![0, 4, 8]);
+    }
+
+    #[test]
+    fn leaf_code_is_found() {
+        let entries = [(0x1000, 0x1040), (0x1080, 0x10c0), (0x10c0, 0x1100)];
+        assert_eq!(gap(&entries, 0x1050), Some((0x1040, 0x1080)));
+        assert_eq!(gap(&entries, 0x1040), Some((0x1040, 0x1080)));
+        assert_eq!(gap(&entries, 0x1020), None, "in an entry");
+        assert_eq!(gap(&entries, 0x10c0), None);
+        assert_eq!(gap(&entries, 0x800), None, "before the first");
+        assert_eq!(gap(&entries, 0x1200), None, "after the last");
+        assert_eq!(gap(&[(0x1000, 0x1040), (0x100000, 0x100040)], 0x2000), None, "too far apart");
+        // int3; int3; mov [rcx], edx; ret
+        let code = [0xcc, 0xcc, 0x89, 0x11, 0xc3];
+        let mem = |at: usize, out: &mut [u8]| {
+            out.copy_from_slice(&code[at - 0x1000..at - 0x1000 + out.len()]);
+            out.len()
+        };
+        assert!(starts_at(0x1000, 0x1005, 0x1002, mem));
+        assert!(starts_at(0x1000, 0x1005, 0x1004, mem));
+        assert!(!starts_at(0x1000, 0x1005, 0x1003, mem), "inside the store");
     }
 
     #[test]

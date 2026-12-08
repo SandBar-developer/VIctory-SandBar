@@ -39,6 +39,12 @@ pub(crate) enum Kind {
     /// Ours: the compare of the pieces a submission's shaders may have
     /// written, and the fetch of the flagged ones inside the flight.
     Check,
+    /// Ours: a list's prelude (texture state moves, twin copies, uploads
+    /// and detiles in front of the title's lists).
+    Prelude,
+    /// Ours: the fetch of what shaders wrote to the card's memory, on the
+    /// drawing queue (a fetch on the copy queue is not timed).
+    Fetch,
     /// Every other host list: the title's own, our present copies.
     Lists,
     /// Inside one of those: from where a pipeline is bound to where the
@@ -49,7 +55,7 @@ pub(crate) enum Kind {
 /// Since the last frame-rate line: microseconds and lists of ours that bring
 /// the card's copies up to date (sync), of ours that compare (check), and of
 /// every other host list.
-static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static TOTALS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
@@ -172,18 +178,23 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
+    let [sync_us, syncs, check_us, checks, lists_us, lists, prelude_us, preludes, fetch_us, fetches] =
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
          {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
-         {:.1} ms in {:.0} of our compare lists",
+         {:.1} ms in {:.0} of our compare lists, {:.1} ms in {:.0} of our preludes, {:.1} ms in {:.0} of our fetches",
         ms(lists_us),
         lists as f64 / frames,
         ms(sync_us),
         syncs as f64 / frames,
         ms(check_us),
-        checks as f64 / frames
+        checks as f64 / frames,
+        ms(prelude_us),
+        preludes as f64 / frames,
+        ms(fetch_us),
+        fetches as f64 / frames
     );
 }
 
@@ -325,6 +336,14 @@ pub(crate) fn collect() {
             Kind::Check => {
                 TOTALS[2].fetch_add(us, Relaxed);
                 TOTALS[3].fetch_add(1, Relaxed);
+            }
+            Kind::Prelude => {
+                TOTALS[6].fetch_add(us, Relaxed);
+                TOTALS[7].fetch_add(1, Relaxed);
+            }
+            Kind::Fetch => {
+                TOTALS[8].fetch_add(us, Relaxed);
+                TOTALS[9].fetch_add(1, Relaxed);
             }
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);

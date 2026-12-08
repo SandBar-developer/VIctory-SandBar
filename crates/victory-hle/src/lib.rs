@@ -45,6 +45,7 @@ pub mod awake;
 pub mod modules;
 #[cfg(windows)]
 pub mod heapclass;
+pub mod smallplace;
 #[cfg(windows)]
 pub mod mousehook;
 mod registry;

@@ -4154,6 +4154,55 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     (true, n)
 }
 
+/// The pages behind title memory `[at, at + len)`, if views kept in our
+/// books alone show all of it: where to write them through the sections'
+/// own views, piece by piece in address order, with no view of the host's
+/// made at the title's address (DirectStorage's plain writes,
+/// `VICTORY_DSTORAGE_IN_BOOKS=1`). Held: each section's view stands while
+/// this does, whatever the title unmaps.
+pub(crate) struct SoftWindow {
+    _slice: Slice,
+    at: usize,
+    len: usize,
+}
+
+impl SoftWindow {
+    pub(crate) fn at(&self) -> *mut u8 {
+        self.at as *mut u8
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+pub(crate) fn soft_windows(at: usize, len: usize) -> Option<Vec<SoftWindow>> {
+    if len == 0 || !maybe_lazy(at, len) {
+        return None;
+    }
+    let mut views = Vec::new();
+    {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let mut next = at;
+        while next < at + len {
+            let (&base, (size, slice)) = lazy.range(..=next).next_back()?;
+            if next >= base + *size {
+                return None;
+            }
+            let n = (base + *size - next).min(at + len - next);
+            views.push((base, next, n, slice.clone()));
+            next += n;
+        }
+    }
+    let mut out = Vec::with_capacity(views.len());
+    for (base, from, n, slice) in views {
+        let (first, within) = ((from - base) / PAGE, (from - base) % PAGE);
+        let window = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE))?;
+        out.push(SoftWindow { _slice: slice, at: window + within, len: n });
+    }
+    Some(out)
+}
+
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
 /// `[at, at + len)` that views in our books alone show, in order, those
 /// that touch as one: (address, bytes).

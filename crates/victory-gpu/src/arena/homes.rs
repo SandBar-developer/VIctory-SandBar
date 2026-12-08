@@ -525,6 +525,7 @@ pub(crate) fn home(section: usize, offset: u64, from: usize, at: usize, most: u6
     }
     let heap = homes.heap(h).heap.clone();
     homes.of.insert((section, offset), home);
+    ever_new((section, offset));
     homes.back.insert(index(h, p), (section, offset));
     // A page given back before (`super::evict`): a miss.
     if let Some(at) = homes.evicted.remove(&(section, offset)) {
@@ -1116,6 +1117,137 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     }
 }
 
+/// `VICTORY_ARENA_DIRECT_CHECK_WHO=1` (off by default; a measurement, with
+/// [`direct_check`]): for the 64-byte lines of a home that still differ
+/// from title memory 100 ms on, whether anyone noted the line since the
+/// home was made (a stub of the hooks, another writer's notice, nobody), and
+/// which side changed between the two looks (neither, title memory, the
+/// home, both).
+///
+/// Why: such lines were found in bytes the card reads with no store of the
+/// title's left to the guards and no stub's line stale; this tells a writer
+/// that changes title memory with nothing told from something that changes
+/// the home (the card), and from a notice that did not reach the home.
+fn who_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| direct_check() != 0 && crate::switch::on("VICTORY_ARENA_DIRECT_CHECK_WHO"))
+}
+
+const LINE_WORDS: usize = PAGE / 64 / 64;
+
+/// The lines of a page noted since its home was made ([`who_on`]): by the
+/// hooks' stubs, and by the other writers.
+struct Ever {
+    stub: [u64; LINE_WORDS],
+    writer: [u64; LINE_WORDS],
+    /// The last writer to note each line (`super::who`'s number plus one).
+    last: [u8; PAGE / 64],
+}
+
+impl Default for Ever {
+    fn default() -> Ever {
+        Ever { stub: [0; LINE_WORDS], writer: [0; LINE_WORDS], last: [0; PAGE / 64] }
+    }
+}
+
+/// [`who_on`]'s lines still differing that a writer noted, by the last
+/// writer to note them (`super::who`'s number).
+static WHO_BY: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static EVER: Mutex<Option<std::collections::HashMap<(usize, u64), Box<Ever>>>> = Mutex::new(None);
+
+fn ever_new(key: (usize, u64)) {
+    if who_on()
+        && let Some(ever) = EVER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ever.remove(&key);
+    }
+}
+
+/// The hooks' sweep told lines `taken` of the page at `views` ([`who_on`]).
+pub(crate) fn ever_stub(views: &[usize], taken: &[u64; LINE_WORDS]) {
+    if !who_on() {
+        return;
+    }
+    let Some(key) = views.iter().find_map(|&v| crate::inplace::page_at(v)) else {
+        return;
+    };
+    let mut ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
+    let page = ever.get_or_insert_with(Default::default).entry(key).or_default();
+    for (had, new) in page.stub.iter_mut().zip(taken) {
+        *had |= new;
+    }
+}
+
+/// A writer told `[at, at + len)` written ([`who_on`]).
+pub(crate) fn ever_wrote(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
+    if !who_on() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut a = at;
+    while a < end {
+        let to = end.min((a / PAGE + 1) * PAGE);
+        if let Some(key) = crate::inplace::page_at(a & !(PAGE - 1)) {
+            let mut ever = EVER.lock().unwrap_or_else(|e| e.into_inner());
+            let page = ever.get_or_insert_with(Default::default).entry(key).or_default();
+            let who = super::who(by) as u8 + 1;
+            for line in (a % PAGE) / 64..=((to - 1) % PAGE) / 64 {
+                page.writer[line / 64] |= 1 << (line % 64);
+                page.last[line] = who;
+            }
+        }
+        a = to;
+    }
+}
+
+/// [`who_on`]'s lines still differing, by who noted them (a stub, another
+/// writer, nobody) and by what changed since the first look (neither, title
+/// memory, the home, both); since the start.
+static WHO_LINES: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+
+fn who_lines(key: (usize, u64), ours: &[u8], title: &[u8], home_was: &[u8], title_was: &[u8]) {
+    let (stub, writer, last) = EVER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|ever| ever.get(&key))
+        .map_or(([0; LINE_WORDS], [0; LINE_WORDS], [0; PAGE / 64]), |e| (e.stub, e.writer, e.last));
+    for line in 0..PAGE / 64 {
+        let at = line * 64..line * 64 + 64;
+        if ours[at.clone()] == title[at.clone()] {
+            continue;
+        }
+        let noted = if stub[line / 64] >> (line % 64) & 1 != 0 {
+            0
+        } else if writer[line / 64] >> (line % 64) & 1 != 0 {
+            1
+        } else {
+            2
+        };
+        let moved = usize::from(title[at.clone()] != title_was[at.clone()]) | usize::from(ours[at.clone()] != home_was[at]) << 1;
+        WHO_LINES[noted][moved].fetch_add(1, Relaxed);
+        if noted == 1 {
+            WHO_BY[usize::from(last[line]).saturating_sub(1).min(31)].fetch_add(1, Relaxed);
+        }
+    }
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) {
+        *said = Some(std::time::Instant::now());
+        let of = |k: usize| -> Vec<String> { WHO_LINES[k].iter().map(|n| n.load(Relaxed).to_string()).collect() };
+        tracing::info!(
+            "direct check, who (VICTORY_ARENA_DIRECT_CHECK_WHO): lines of homes still differing 100 ms on, since the start (neither side changed since the first look / title memory did / the home did / both): noted by a stub {}; by another writer {}; by nobody {}",
+            of(0).join(" / "),
+            of(1).join(" / "),
+            of(2).join(" / ")
+        );
+        let mut by: Vec<(u64, usize)> = WHO_BY.iter().enumerate().map(|(i, n)| (n.load(Relaxed), i)).filter(|&(n, _)| n != 0).collect();
+        by.sort_unstable_by_key(|&(n, _)| std::cmp::Reverse(n));
+        let by: Vec<String> = by.iter().map(|&(n, i)| format!("{} {n}", super::who_name(i))).collect();
+        tracing::info!("direct check, who: the lines a writer noted, by the last one to note them: {}", by.join(", "));
+    }
+}
+
 /// A page whose home differed from title memory outside the bytes written,
 /// to be looked at again ([`recheck`]): its key, where title memory shows
 /// it (a title address, or our view of its section), the way, when.
@@ -1123,6 +1255,8 @@ struct Later {
     key: (usize, u64),
     ram: usize,
     path: usize,
+    /// [`who_on`]: the home and title memory as first looked at.
+    first: Option<(Vec<u8>, Vec<u8>)>,
     at: std::time::Instant,
 }
 
@@ -1190,7 +1324,8 @@ fn direct_compare(section: usize, offset: u64, home: usize, ram: usize, within: 
         DIRECT_CHECKED[CHECK_ELSEWHERE_BYTES].fetch_add(outside as u64, Relaxed);
         let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
         if later.len() < 256 {
-            later.push(Later { key: (section, offset), ram, path, at: std::time::Instant::now() });
+            let first = who_on().then(|| (ours.clone(), title.clone()));
+            later.push(Later { key: (section, offset), ram, path, first, at: std::time::Instant::now() });
         }
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1252,6 +1387,9 @@ fn recheck() {
         }
         DIRECT_CHECKED[CHECK_STILL].fetch_add(1, Relaxed);
         DIRECT_CHECKED[CHECK_STILL_BYTES].fetch_add(n as u64, Relaxed);
+        if let Some((home_was, title_was)) = &l.first {
+            who_lines(l.key, &ours, &title, home_was, title_was);
+        }
         if SAID.fetch_add(1, Relaxed) < 24 {
             let first = first.unwrap_or(0);
             let last = (0..PAGE).rev().find(|&i| ours[i] != title[i]).unwrap_or(first);

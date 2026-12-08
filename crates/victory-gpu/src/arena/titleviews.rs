@@ -787,6 +787,29 @@ impl Reads {
                 }] += 1;
             }
         }
+        // The pieces under the pages touched (`VICTORY_POOL_ALLOCS`).
+        if super::allocs::on() {
+            let touched: Vec<(usize, u32, u32)> = {
+                let sample = SAMPLE.read().unwrap_or_else(|e| e.into_inner());
+                pages
+                    .iter()
+                    .filter_map(|&(p, _)| {
+                        let slot = sample.get(&p).filter(|s| s.window == window)?;
+                        let n = &PAGE_N[slot.index as usize];
+                        let (r, w) = (n[0].load(Relaxed), n[1].load(Relaxed));
+                        (r > 0 || w > 0).then_some((p, r, w))
+                    })
+                    .collect()
+            };
+            let parts: Vec<usize> = touched.iter().map(|t| t.0).collect();
+            let pieces = super::allocs::over(&parts, SUB);
+            for (&(p, r, w), pieces) in touched.iter().zip(&pieces).take(64) {
+                tracing::info!(
+                    "title reads: window {window}, the 4 KiB part at {p:#x}: {r} loads, {w} stores; pieces there: [{}]",
+                    if pieces.is_empty() { "none known".into() } else { pieces.join("; ") }
+                );
+            }
+        }
         let names = ["written outside the arena lately", "not written so"];
         let groups: Vec<String> = (0..2)
             .map(|g| {

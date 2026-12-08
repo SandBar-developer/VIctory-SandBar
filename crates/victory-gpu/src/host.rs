@@ -9593,9 +9593,15 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                // (Timestamps on a copy queue are not everywhere.)
+                let timed = match copy_queue.is_some() {
+                    true => crate::cardmeter::Span::NONE,
+                    false => crate::cardmeter::begin(&list, crate::cardmeter::Kind::Fetch),
+                };
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
+                crate::cardmeter::end(&list, timed);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
@@ -10010,9 +10016,11 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Fetch);
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
+                    crate::cardmeter::end(list, timed);
                     list.Close()?;
                     before_send(&self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -10330,6 +10338,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         #[cfg(feature = "diagnostics")]
+        if crate::timeline::on() {
+            for list in h.lists.iter().flatten() {
+                crate::timeline::point("a list sent", windows::core::Interface::as_raw(list) as u64);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         if let Some([front, behind]) = self.span_lists(h.fence) {
             h.lists.insert(0, Some(front));
             h.lists.push(Some(behind));
@@ -10627,6 +10641,7 @@ impl Host {
                 crate::streamline::hudless_submitted(id);
             }
         }
+        next("submit: the heaps' records begun");
         let was_working = working(true);
         submitting(1, runs.len());
         // The round of the heaps' records asked for when the title submitted
@@ -10640,12 +10655,15 @@ impl Host {
         // `VICTORY_ARENA_HOOKS=1`: places patched, and the lines their stubs
         // noted told (in the journal, and to the arena's mirror), before this
         // submission asks the write watch and sends the mirror.
+        next("submit: the arena hooks' noted lines told");
         crate::arena::hooks::sweep();
         // `VICTORY_ARENA_LINE_REFRESH=1`: the due blocks under copies kept by
         // their lines noted, as their askings would have.
+        next("submit: the arena's due blocks swept");
         crate::arena::lines::submission_began();
         crate::arena::pagecensus::tick();
         let mut batch = Batch::reused();
+        next("submit: the first asking begun");
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
@@ -11085,6 +11103,12 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        if crate::timeline::on() {
+            for list in lists.iter().flatten() {
+                crate::timeline::point("a list sent", windows::core::Interface::as_raw(list) as u64);
+            }
+        }
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -12696,6 +12720,7 @@ impl HostList {
         let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList, fresh: bool| unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Prelude);
                 // First, while every buffer is as the call found it (common).
                 card_fills::record(list, &plan.card_fills);
                 if !plan.aliasing.is_empty() {
@@ -12721,6 +12746,7 @@ impl HostList {
                 for staging in &plan.detiles {
                     staging.record_detile(list, plan.submission);
                 }
+                crate::cardmeter::end(list, timed);
                 list.Close()
             })
         };
@@ -15680,10 +15706,26 @@ fn zero(to: *mut u8, n: usize) {
     unsafe { to.write_bytes(0, n) };
 }
 
+thread_local! {
+    /// Bytes this thread read from the pages of views in the books
+    /// (`crate::watch::soft_who_on`).
+    static SOFT_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    if crate::watch::soft_who_on() {
+        let before = SOFT_READ.get();
+        let read = read(src, dst.as_mut_ptr(), dst.len());
+        let bytes = SOFT_READ.get() - before;
+        if bytes != 0 {
+            crate::watch::soft_who(1, bytes, std::panic::Location::caller());
+        }
+        return read;
+    }
     #[cfg(windows)]
     if card_reads_on() && crate::cardpool::holds(src as u64, dst.len() as u64) {
         let started = std::time::Instant::now();
@@ -15802,6 +15844,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             }
             if n == 0 {
                 return false;
+            }
+            if from_pages {
+                SOFT_READ.set(SOFT_READ.get() + n);
             }
             done += n;
         }

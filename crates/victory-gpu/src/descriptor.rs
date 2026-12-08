@@ -647,11 +647,22 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
-            (heap.host.get(), &heap.written, increment(heap.desc.kind))
-        else {
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
             continue;
         };
+        // A heap whose memory the watch does not track (with the card pools
+        // its memory is the pool's lead: committed memory of the PC's, no
+        // view of physical pages and not write-watched) has no `written`,
+        // and was passed over here whole: the hooks' journal of its slots
+        // (`crate::heap_hooks`) was filled and never taken, and a record the
+        // title copied in reached the host only when a draw read it through
+        // a table. `VICTORY_HEAP_HOOKS_UNWATCHED=1` (off by default): such a
+        // heap is synced by the journal alone; nothing is guarded again
+        // there, as nothing is guarded.
+        let written = heap.written.as_ref();
+        if written.is_none() && !(crate::heap_hooks::adopted(start) && crate::asked_for!("VICTORY_HEAP_HOOKS_UNWATCHED")) {
+            continue;
+        }
         let step = u64::from(step);
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
@@ -686,7 +697,9 @@ pub(crate) fn sync_heaps() {
             // opened it) is guarded again, and what was written there meanwhile is
             // noted: every write into the heap is a hooked one, or faults.
             let began = std::time::Instant::now();
-            crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
+            if let Some(written) = written {
+                crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
+            }
             spent[0] += since(began);
             for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
                 let from = start as usize + first as usize * step as usize;
@@ -694,7 +707,7 @@ pub(crate) fn sync_heaps() {
             }
         } else {
             let began = std::time::Instant::now();
-            let taken = written.take(start as usize, end as usize);
+            let taken = written.map(|w| w.take(start as usize, end as usize)).unwrap_or_default();
             spent[0] += since(began);
             for (range_from, range_end) in taken {
                 let mut page = range_from & !(crate::watch::PAGE - 1);

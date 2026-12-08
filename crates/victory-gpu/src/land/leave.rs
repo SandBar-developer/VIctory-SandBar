@@ -6,15 +6,23 @@
 //! keep their old bytes there, so a range the title does read shows old
 //! bytes, and one it writes sends the old bytes round it back to the card
 //! with its own: the list is only as good as the census behind it.
+//! `VICTORY_LAND_LEAVE=all` leaves every piece (a test: the read probe of
+//! 2026-12-08 saw no load by the title in any fetched block).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// `VICTORY_LAND_LEAVE=all`: every piece is left.
+fn all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("VICTORY_LAND_LEAVE").is_some_and(|v| v == "all"))
+}
 
 /// Sorted, apart: from, to.
 fn ranges() -> &'static [(usize, usize)] {
     static RANGES: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
     RANGES.get_or_init(|| {
-        let Some(path) = std::env::var_os("VICTORY_LAND_LEAVE").filter(|p| !p.is_empty() && p != "0") else {
+        let Some(path) = std::env::var_os("VICTORY_LAND_LEAVE").filter(|p| !p.is_empty() && p != "0" && p != "all") else {
             return Vec::new();
         };
         let text = match std::fs::read_to_string(&path) {
@@ -56,7 +64,7 @@ fn parse(text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(crate) fn on() -> bool {
-    !ranges().is_empty()
+    all() || !ranges().is_empty()
 }
 
 /// Pieces and bytes left since the last frame-rate line.
@@ -66,7 +74,7 @@ static LEFT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) fn leaves(at: usize, len: usize) -> bool {
     let r = ranges();
     let i = r.partition_point(|&(from, _)| from <= at);
-    let left = i > 0 && at + len <= r[i - 1].1;
+    let left = all() || (i > 0 && at + len <= r[i - 1].1);
     if left {
         LEFT[0].fetch_add(1, Ordering::Relaxed);
         LEFT[1].fetch_add(len as u64, Ordering::Relaxed);

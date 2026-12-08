@@ -792,6 +792,10 @@ pub fn run(
     // `VICTORY_HEAP_CLASSES` (off by default): hooks that only look.
     // SAFETY: as above; the image is `size_of_image` bytes.
     unsafe { victory_hle::heapclass::install(image.base(), image.info().size_of_image as usize) };
+    // `VICTORY_ARENA_SMALL_APART` (off by default): where the title's small
+    // CPU-only pieces go.
+    // SAFETY: as above.
+    unsafe { victory_hle::smallplace::install(image.base(), image.info().size_of_image as usize) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.

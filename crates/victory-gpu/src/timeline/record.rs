@@ -375,7 +375,7 @@ pub(crate) fn title_thread() {
 /// on a value in memory has no event of its own).
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
         OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
     };
@@ -402,13 +402,17 @@ fn sample() {
                 continue;
             }
             let mut words = [0usize; 64];
+            // In a monitored wait (`monitorx` / `mwaitx`, or what the loader put in their
+            // place): the registers such a loop keeps its word's address, the value it wants
+            // and its mask in (rax, rdi, rsi, r13), and the word itself.
+            let mut monitored: Option<[u64; 5]> = None;
             // SAFETY: zeroed is a valid CONTEXT; the thread is another one of
             // this process and runs on before anything here allocates or
             // locks; its stack is read from its pointer to the end of that
             // page alone.
             let at = unsafe {
                 let mut context = Aligned(std::mem::zeroed());
-                context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+                context.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
                 if SuspendThread(thread) == u32::MAX {
                     continue;
                 }
@@ -418,6 +422,21 @@ fn sample() {
                     let n = ((sp | 0xfff) + 1 - sp) / 8;
                     for (i, word) in words.iter_mut().enumerate().take(n) {
                         *word = (sp as *const usize).add(i).read_volatile();
+                    }
+                    let ip = context.0.Rip as usize;
+                    // (The 3 bytes before it on its own page only: the page before may be no code's.)
+                    if ip > 0x1_0000 && ip & 0xfff >= 3 {
+                        let before = [
+                            (ip as *const u8).sub(3).read_volatile(),
+                            (ip as *const u8).sub(2).read_volatile(),
+                            (ip as *const u8).sub(1).read_volatile(),
+                        ];
+                        if matches!(before, [0x0f, 0x01, 0xfa | 0xfb] | [0x0f, 0x1f, 0x00] | [0xf3, 0x90, 0x90]) {
+                            let at = context.0.Rdi as usize;
+                            // (Read only where the loop itself reads: a word on a page it has just read.)
+                            let word = if at & 7 == 0 && at > 0x1_0000 && at >> 47 == 0 { (at as *const u64).read_volatile() } else { 0 };
+                            monitored = Some([context.0.Rax, context.0.Rdi, context.0.Rsi, context.0.R13, word]);
+                        }
                     }
                 }
                 ResumeThread(thread);
@@ -432,6 +451,13 @@ fn sample() {
                 *frame = word;
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            if let Some([rax, rdi, rsi, r13, word]) = monitored {
+                put_of(id, Kind::Point, "monitored wait: rax", (t, t), rax, 0, 0);
+                put_of(id, Kind::Point, "monitored wait: rdi", (t, t), rdi, 0, 0);
+                put_of(id, Kind::Point, "monitored wait: rsi", (t, t), rsi, 0, 0);
+                put_of(id, Kind::Point, "monitored wait: r13", (t, t), r13, 0, 0);
+                put_of(id, Kind::Point, "monitored wait: the word at rdi", (t, t), word, 0, 0);
+            }
         }
         let until = ticks() + frequency() / 4000;
         while ticks() < until {

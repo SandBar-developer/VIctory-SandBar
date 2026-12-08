@@ -74,6 +74,31 @@ fn bucket(run: u32) -> usize {
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    #[cfg(feature = "diagnostics")]
+    if crate::timeline::on() {
+        // For the timeline: which list each barrier is recorded on, by kind (the list's pointer is
+        // matched with "a list sent" at its submission, and so with its time on the card).
+        let id = windows::core::Interface::as_raw(list) as u64;
+        let (mut full, mut one, mut moves) = (false, false, false);
+        for b in barriers {
+            match b.Type {
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION | D3D12_RESOURCE_BARRIER_TYPE_ALIASING => moves = true,
+                // SAFETY: the type says which member is set.
+                D3D12_RESOURCE_BARRIER_TYPE_UAV if unsafe { &b.Anonymous.UAV }.pResource.is_none() => full = true,
+                D3D12_RESOURCE_BARRIER_TYPE_UAV => one = true,
+                _ => {}
+            }
+        }
+        if full {
+            crate::timeline::point("barrier: a wait for every earlier shader write", id);
+        }
+        if one {
+            crate::timeline::point("barrier: a wait for one resource's writes", id);
+        }
+        if moves {
+            crate::timeline::point("barrier: state moves", id);
+        }
+    }
     if on() {
         add(CALLS, 1);
         for b in barriers {
@@ -92,8 +117,31 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
             }
         }
     }
+    if drop_full_waits() {
+        // A test: the waits for every earlier shader write are not recorded (the picture may break).
+        let kept: Vec<D3D12_RESOURCE_BARRIER> = barriers
+            .iter()
+            // SAFETY: the type says which member is set.
+            .filter(|b| !(b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { &b.Anonymous.UAV }.pResource.is_none()))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            // SAFETY: the caller's.
+            unsafe { list.ResourceBarrier(&kept) };
+        }
+        // The clones hold no reference of their own.
+        std::mem::forget(kept);
+        return;
+    }
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
+}
+
+/// `VICTORY_BARRIER_DROP_FULL_WAITS=1` (a test, off by default): UAV barriers that name no resource
+/// are not recorded, to see what of the card's time they are.
+fn drop_full_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BARRIER_DROP_FULL_WAITS"))
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
@@ -166,6 +214,7 @@ impl Default for Track {
 impl Track {
     /// The title waits for earlier shader writes (all resources, or one).
     pub(crate) fn wait(&mut self, global: bool) {
+        crate::timeline::point("the title's wait (barrier, barrier group or pipeline sync)", u64::from(global));
         add(TITLE_WAITS, 1);
         if self.run > 0 {
             add(RUNS + bucket(self.run), 1);

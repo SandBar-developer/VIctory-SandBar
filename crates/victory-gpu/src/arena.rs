@@ -30,6 +30,7 @@
 //! noted them ([`check`]).
 #![cfg(windows)]
 
+pub(crate) mod allocs;
 pub(crate) mod evict;
 pub(crate) mod homes;
 pub(crate) mod hooks;
@@ -338,6 +339,11 @@ fn wrote_by(at: usize, len: usize, by: &'static std::panic::Location<'static>) {
     // itself, `homes::direct_plain`).
     if mirror::pages() && !REMAP.get() && !homes::homes_have_it() {
         homes::copy_in(at, len, by);
+    }
+    // (`VICTORY_ARENA_DIRECT_CHECK_WHO`: the stubs' lines come through here
+    // too, with the homes left out; they are kept apart by the sweep.)
+    if !REMAP.get() {
+        homes::ever_wrote(at, len, by);
     }
     // The mirror's bytes to send, first: a texture that sees the count
     // raised below then finds them among the ones its submission sends
