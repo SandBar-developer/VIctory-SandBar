@@ -1717,17 +1717,80 @@ fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, writt
     if asked.iter().rev().take(4).any(|&(x, y)| x <= first && last <= y) {
         return;
     }
-    if let Some(pages) = kernel_written(first, last) {
-        written.extend(pages);
-        asked.push((first, last));
-        return;
+    // A piece the kernel refused alone fails every asking over it: the run
+    // is not asked whole ([`split_refused`]).
+    let sure_to_fail = pieces.len() > 1 && split_refused() && pieces.iter().any(|&(f, l)| refused_alone(f, l));
+    if !sure_to_fail {
+        if let Some(pages) = kernel_written(first, last) {
+            written.extend(pages);
+            asked.push((first, last));
+            return;
+        }
+        if pieces.len() == 1 {
+            return;
+        }
     }
-    if pieces.len() == 1 {
+    if split_refused() && ask_around_refused(pieces, asked, written) {
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run_all(a, asked, written);
     ask_run_all(b, asked, written);
+}
+
+/// `VICTORY_ASK_SPLIT=0`: a run of [`ask_once`] the kernel refuses is asked
+/// again by halves only, as before. On by default: it is asked again in the
+/// parts between its pieces known not to be write-watched
+/// ([`ask_around_refused`]), and not asked whole at all where one of its
+/// pieces was refused alone ([`refused_alone`]).
+///
+/// Why: under Wine a refused asking costs as much as one that answers (it
+/// waits for the lock over the process's memory map, which the title's
+/// changes of mapping hold), and halving found one view among a run's pieces
+/// with two refused askings for every halving, at every submission. Leaving
+/// those pieces out of the asking altogether (`VICTORY_ASK_SKIP_REFUSED=1`)
+/// lost, 13.3 to 11.5 fps in one scene (2026-12-04): some of them the
+/// kernel answers, and their refreshes then asked each on its own. Here every
+/// piece is still asked within the one asking; only the refused askings on
+/// the way there are fewer.
+fn split_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether the kernel refused an asking of exactly `[first, last)` lately
+/// (the refusals [`kernel_written`] keeps): any asking over it fails too.
+fn refused_alone(first: usize, last: usize) -> bool {
+    keep_refusals() && refusals(|r| r.contains(&(first, last)))
+}
+
+/// [`ask_run_all`] of a run whose asking failed (or would): the parts
+/// between its pieces known not to be write-watched ([`refused_alone`],
+/// [`not_write_watched`]) asked each as a run, those pieces after, the ones
+/// refused alone not again. `false` (nothing asked) where none of its pieces
+/// is known so, or all are and none was refused alone: halving decides then.
+fn ask_around_refused(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) -> bool {
+    let known: Vec<bool> = pieces.iter().map(|&(f, l)| refused_alone(f, l) || not_write_watched(f, l)).collect();
+    let count = known.iter().filter(|&&k| k).count();
+    if count == 0 {
+        return false;
+    }
+    let others: Vec<(usize, usize)> =
+        pieces.iter().zip(&known).filter(|&(&(f, l), &k)| k && !refused_alone(f, l)).map(|(&p, _)| p).collect();
+    if count == pieces.len() && others.len() == pieces.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < pieces.len() {
+        let k = i + known[i..].iter().take_while(|&&k| k == known[i]).count();
+        if !known[i] {
+            ask_run_all(&pieces[i..k], asked, written);
+        }
+        i = k;
+    }
+    // (Some of them the kernel answers: asked together, by halves where that fails.)
+    ask_run_all(&others, asked, written);
+    true
 }
 
 /// Whether `[first, last)` lies inside a sorted, non-touching `ahead` slice.
