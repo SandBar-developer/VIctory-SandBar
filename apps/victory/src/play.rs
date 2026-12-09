@@ -891,9 +891,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // went 870 MB over its budget with both and ran at 6.8 fps, RTX 3080,
     // 2026-12-06, so the menu and the start screen say so). With B a 10 GB card went
     // 0.2-0.7 GB over its budget while the camera turned in the city and lost
-    // the device once (2026-12-05): A or none there. Not on the
-    // Series X profile, whose pools would add 2.4-3.7 GB to a card that
-    // profile already fills. `--set VICTORY_CARD_WC_POOL=<MiB>[,<MiB>]` sets
+    // the device once (2026-12-05): A or none there. The
+    // Series X profile's pools are larger (whole they would add 2.4-5.9 GB to a card that
+    // profile already fills). `--set VICTORY_CARD_WC_POOL=<MiB>[,<MiB>]` sets
     // the sizes on either profile.
     // Unless one was picked: both, on every card. Whole they did not fit a 10 GB card (above);
     // since 2026-12-09 each is made of 16 MiB pieces that take video memory only once the card
@@ -919,14 +919,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     } else {
         // The Series X profile's own pick (its pools are larger: A 2199 MiB,
-        // B 2414, 3679 at 4K): none unless picked. Not run on a card yet.
-        let pools = saved(X_POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("none");
+        // B 2414, 3679 at 4K): both unless one was picked, in pieces as Series S's
+        // (none unless picked until 2026-12-09). Not run on a card yet.
+        let pools = saved(X_POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("both");
         let b = if res == "4k" { "3679" } else { "2414" };
         match pools {
             "a" => set("VICTORY_CARD_WC_POOL", "2199"),
             "b" => set("VICTORY_CARD_WC_POOL", b),
             "both" => set("VICTORY_CARD_WC_POOL", &format!("{b},2199")),
             _ => {}
+        }
+        if pools != "none" {
+            set("VICTORY_CARD_WC_POOL_CHUNK_MB", "16");
+            set("VICTORY_CARD_WC_POOL_CHUNK_SHRINK", "10");
         }
         set(X_POOLS, pools);
     }
@@ -2644,12 +2649,17 @@ VICTORY_MENU_ULTRA=1
         assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("1795,1277"), Some("both")));
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL"), None);
-        assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=both\r\n"), "VICTORY_CARD_WC_POOL"), None);
-        // The Series X profile: its own pick and sizes, none unless picked.
+        // The Series X profile: its own pick and sizes (Series S's pick does not count there), both
+        // unless picked, in pieces too.
+        assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=a\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414,2199"));
+        let s = run("VICTORY_MENU_X_CARD_POOLS=none\r\n");
+        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL"), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB")), (None, None));
+        let s = run("");
+        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB").as_deref(), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_SHRINK").as_deref()), (Some("16"), Some("10")));
         let s = run("VICTORY_MENU_X_CARD_POOLS=both\r\nVICTORY_MENU_RES=4k\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("3679,2199"));
         assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414"));
-        assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("none"));
+        assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("both"));
         // Unpicked: both, whatever the card.
         assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["both"; 6]);
         // RAY TRACING: one of the two switches, never both, over the older lines.
@@ -2808,9 +2818,9 @@ VICTORY_MENU_ULTRA=1
                 assert_eq!(s.get(k).map(String::as_str), Some(v), "{profile}: {k}");
             }
             assert!(s.contains_key("VICTORY_POOL_MIRROR"), "{profile}");
-            // (The second write-combined pool whole on the card: Series S's size only.)
+            // (Both write-combined pools on the card, each profile's sizes.)
             let wc_pool = s.get("VICTORY_CARD_WC_POOL").map(String::as_str);
-            assert_eq!(wc_pool, (profile == "Series S").then_some("1795,1277"), "{profile}");
+            assert_eq!(wc_pool, Some(if profile == "Series S" { "1795,1277" } else { "2414,2199" }), "{profile}");
         }
     }
 
