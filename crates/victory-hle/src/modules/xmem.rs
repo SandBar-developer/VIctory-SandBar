@@ -450,7 +450,7 @@ fn virtual_alloc_traced(
     #[cfg(windows)]
     if base.is_null()
         && (kind & (MEM_COMMIT | MEM_RESERVE_PLACEHOLDER) != 0 || kind & PAGES_64K == PAGES_64K)
-        && let Some(at) = victory_gpu::cardpool::allocate(size as u64, protect)
+        && let Some(at) = victory_gpu::cardpool::allocate(size as u64, protect, kind & MEM_COMMIT == 0)
     {
         return at as *mut c_void;
     }

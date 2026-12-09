@@ -828,16 +828,32 @@ fn asked_wholes() -> &'static [u64] {
     })
 }
 
+/// `VICTORY_CARD_WC_POOL`'s `b` (among the sizes, as in `b,1277`): the title's write-combined
+/// reservation it fills later, whatever its size (pool B: 1795 MiB on the Series S profile; on Series X
+/// 2414 or 2506 MiB at 1080p, 3329 at 1440p, 3679 at 4K, so a size cannot name it).
+fn asked_b() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("VICTORY_CARD_WC_POOL").is_ok_and(|v| v.split(',').any(|m| m.trim().eq_ignore_ascii_case("b"))))
+}
+
 /// The title asks for a committed allocation, or a placeholder reservation
 /// it fills later, of `size` bytes, protection `protect`, with no address:
 /// if it is one asked for (`VICTORY_CARD_WC_POOL`, its MiB rounded down or
 /// up: the title's 1795 MiB reservation is 0x703b0000) and write-combined,
 /// it is made whole in the card's memory mapped for the CPU and its address
 /// is returned (`None`: made as always). Zeroed, as committed memory is.
-pub fn allocate(size: u64, protect: u32) -> Option<u64> {
+///
+/// `reserved`: asked with no commit. With [`asked_b`] the first such write-combined one of 1 GiB or
+/// more is taken, whatever its size.
+pub fn allocate(size: u64, protect: u32, reserved: bool) -> Option<u64> {
     dummy();
+    if protect & 0x400 == 0 {
+        return None;
+    }
     let (down, up) = (size >> 20 << 20, size.div_ceil(1 << 20) << 20);
-    if !(asked_wholes().contains(&down) || asked_wholes().contains(&up)) || protect & 0x400 == 0 {
+    static B_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let by_size = asked_wholes().contains(&down) || asked_wholes().contains(&up);
+    if !by_size && !(asked_b() && reserved && size >= 1 << 30 && !B_TAKEN.swap(true, Relaxed)) {
         return None;
     }
     let host = crate::host::host()?;

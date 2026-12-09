@@ -908,8 +908,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     if series_s {
         match pools {
             "a" => set("VICTORY_CARD_WC_POOL", "1277"),
-            "b" => set("VICTORY_CARD_WC_POOL", "1795"),
-            "both" => set("VICTORY_CARD_WC_POOL", "1795,1277"),
+            // (B by what it is, not its size: `b`, the write-combined reservation filled later.)
+            "b" => set("VICTORY_CARD_WC_POOL", "b"),
+            "both" => set("VICTORY_CARD_WC_POOL", "b,1277"),
             _ => {}
         }
         // In pieces (A alone: 640 of 1280 MB taken, standing and through a long drive).
@@ -919,14 +920,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     } else {
         // The Series X profile's own pick (its pools are larger: A 2199 MiB,
-        // B 2414, 3679 at 4K): both unless one was picked, in pieces as Series S's
+        // B 2414 or 2506 at 1080p, 3329 at 1440p, 3679 at 4K, so B is asked for by what it
+        // is, `b`, not by a size): both unless one was picked, in pieces as Series S's
         // (none unless picked until 2026-12-09). Not run on a card yet.
         let pools = saved(X_POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or("both");
-        let b = if res == "4k" { "3679" } else { "2414" };
         match pools {
             "a" => set("VICTORY_CARD_WC_POOL", "2199"),
-            "b" => set("VICTORY_CARD_WC_POOL", b),
-            "both" => set("VICTORY_CARD_WC_POOL", &format!("{b},2199")),
+            "b" => set("VICTORY_CARD_WC_POOL", "b"),
+            "both" => set("VICTORY_CARD_WC_POOL", "b,2199"),
             _ => {}
         }
         if pools != "none" {
@@ -2634,7 +2635,7 @@ VICTORY_MENU_ULTRA=1
         assert_eq!(get(&run("VICTORY_MENU_ULTRA=1\r\n"), "VICTORY_MENU_PRESET").as_deref(), Some("ultra"));
         assert_eq!(get(&run(""), "VICTORY_MENU_PRESET").as_deref(), Some("custom"));
         // GAME POOLS IN VIDEO MEMORY: sizes on the Series S profile only, off unless picked.
-        for (pick, sizes) in [("a", "1277"), ("b", "1795"), ("both", "1795,1277")] {
+        for (pick, sizes) in [("a", "1277"), ("b", "b"), ("both", "b,1277")] {
             let s = run(&format!("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS={pick}\r\n"));
             assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some(sizes), "{pick}");
         }
@@ -2646,19 +2647,19 @@ VICTORY_MENU_ULTRA=1
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB"), None);
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\n");
-        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("1795,1277"), Some("both")));
+        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("b,1277"), Some("both")));
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL"), None);
         // The Series X profile: its own pick and sizes (Series S's pick does not count there), both
         // unless picked, in pieces too.
-        assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=a\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414,2199"));
+        assert_eq!(get(&run("VICTORY_MENU_CARD_POOLS=a\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("b,2199"));
         let s = run("VICTORY_MENU_X_CARD_POOLS=none\r\n");
         assert_eq!((get(&s, "VICTORY_CARD_WC_POOL"), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB")), (None, None));
         let s = run("");
         assert_eq!((get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB").as_deref(), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_SHRINK").as_deref()), (Some("16"), Some("10")));
         let s = run("VICTORY_MENU_X_CARD_POOLS=both\r\nVICTORY_MENU_RES=4k\r\n");
-        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("3679,2199"));
-        assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414"));
+        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("b,2199"));
+        assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("b"));
         assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("both"));
         // Unpicked: both, whatever the card.
         assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["both"; 6]);
@@ -2820,7 +2821,7 @@ VICTORY_MENU_ULTRA=1
             assert!(s.contains_key("VICTORY_POOL_MIRROR"), "{profile}");
             // (Both write-combined pools on the card, each profile's sizes.)
             let wc_pool = s.get("VICTORY_CARD_WC_POOL").map(String::as_str);
-            assert_eq!(wc_pool, Some(if profile == "Series S" { "1795,1277" } else { "2414,2199" }), "{profile}");
+            assert_eq!(wc_pool, Some(if profile == "Series S" { "b,1277" } else { "b,2199" }), "{profile}");
         }
     }
 
