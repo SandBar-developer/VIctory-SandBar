@@ -323,6 +323,12 @@ extern "system" fn resolve(block: u64) -> u64 {
     std::panic::catch_unwind(|| way(block as usize)).unwrap_or(1)
 }
 
+#[cfg(windows)]
+fn no_way_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_HOOKS_NO_WAY_KEPT").is_some_and(|v| v == "1"))
+}
+
 fn way(block: usize) -> u64 {
     let (base, len) = heap();
     if len == 0 || block >= len.div_ceil(BLOCK) {
@@ -335,6 +341,17 @@ fn way(block: usize) -> u64 {
     let Some((ours, _)) = crate::inplace::beside_page(page) else {
         // (Not noted: the page may be shown in a moment.)
         COUNTS[NO_WAY].fetch_add(1, Relaxed);
+        // `VICTORY_HEAP_HOOKS_NO_WAY_KEPT=1` (off unless set): but in the card pools' lead in place
+        // (`crate::cardpool`) it never will be: that is a heap of ours mapped at the title's
+        // address, no view of a section, and the store belongs at the title's address. Noted as
+        // such (1), so the stubs stop asking: 163 thousand askings a frame, each with the
+        // title-memory lock and a look through the views (2026-12-09). A change of what the
+        // addresses show forgets it as any way ([`views_gone`]).
+        #[cfg(windows)]
+        if no_way_kept() && crate::cardpool::in_lead_in_place(page as u64, BLOCK as u64) {
+            // SAFETY: the tables are leaked, as long as the length says (`block` is inside).
+            unsafe { (*CELLS.deltas.load(Acquire).add(block)).store(1, Release) };
+        }
         return 1;
     };
     let delta = ours.wrapping_sub(page) as u64;

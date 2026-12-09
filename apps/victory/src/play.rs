@@ -210,6 +210,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // reading it whole cost 35 ms a frame, 1.3 with the hooks), and the
     // write watch learns the 4 KiB parts written (heap_hooks.rs):
     ("VICTORY_HEAP_HOOKS", "1"),
+    // With the heap in the lead in place a hooked store has no second view to go
+    // through: that is kept, so the stores stop asking (108-163 thousand askings a
+    // frame gone; no fps change outside the runs' spread, two pairs, 2026-12-09):
+    ("VICTORY_HEAP_HOOKS_NO_WAY_KEPT", "1"),
     // Constant buffers out of those pools copied by the card:
     ("VICTORY_CARD_FILLS", "1"),
     // The 16 GiB arena refreshed as its writers tell, not guarded or watched:
