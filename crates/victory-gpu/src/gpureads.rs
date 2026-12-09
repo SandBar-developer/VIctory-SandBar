@@ -130,7 +130,13 @@ fn open() -> (Vec<u64>, Vec<usize>, Vec<(u64, u64, u64)>) {
     }
     let mut by: HashMap<u64, Vec<(u64, u64, u64)>> = HashMap::new();
     for (b, (up, back)) in blocks {
-        by.entry(crate::copycount::alloc_of(b * BLOCK)).or_default().push((b, up, back));
+        // (By the title's reservation where there is one: a pool filled by mapped runs is one group,
+        // not one a run, which used the groups up and left the rest's counts in the last, 2026-12-09.)
+        let alloc = match crate::copycount::reservation_of(b * BLOCK) {
+            0 => crate::copycount::alloc_of(b * BLOCK),
+            r => r,
+        };
+        by.entry(alloc).or_default().push((b, up, back));
     }
     let mut groups: Vec<(u64, Vec<(u64, u64, u64)>)> = by.into_iter().collect();
     groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().map(|x| x.1 + x.2).sum::<u64>()));

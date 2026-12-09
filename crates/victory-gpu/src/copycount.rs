@@ -83,6 +83,13 @@ pub(crate) fn alloc_of(at: u64) -> u64 {
     allocs.range(..=at).rev().take(16).find(|&(&b, &(size, _, _))| at < b + size).map_or(0, |(&b, _)| b)
 }
 
+/// As [`alloc_of`], but the title's allocation or reservation alone, never a mapped run in it (0: none):
+/// a reservation the title fills by mapped runs is one, whatever its runs.
+pub(crate) fn reservation_of(at: u64) -> u64 {
+    let allocs = ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+    allocs.range(..=at).rev().take(16).find(|&(&b, &(size, _, _))| at < b + size).map_or(0, |(&b, _)| b)
+}
+
 /// Copies counted by the allocation of their source and the place that
 /// copied: copies, bytes.
 type AllocKey = (u64, &'static str, u32);
