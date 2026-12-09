@@ -895,9 +895,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // Series X profile, whose pools would add 2.4-3.7 GB to a card that
     // profile already fills. `--set VICTORY_CARD_WC_POOL=<MiB>[,<MiB>]` sets
     // the sizes on either profile.
-    // Unless one was picked: both from 12 GB of card memory, A alone below
-    // (a 10 GB card with A and hardware RT was at or over its budget in
-    // four runs of 2026-12-06, 8.5-9.5 of 8.8-8.9 GB; with both it does not fit).
+    // Unless one was picked: both, on every card. Whole they did not fit a 10 GB card (above);
+    // since 2026-12-09 each is made of 16 MiB pieces that take video memory only once the card
+    // uses them, and give it back after 10 s without a user: 1216 of 3088 MB taken with both
+    // (A 640, B 576), the card at 7650 of a budget of 8416 MB, 19.4 fps (RTX 3080, city, RT and
+    // DLSS off, one run; not run with them on, nor on a smaller card).
     #[cfg(not(test))]
     let card_gb = card_memory_gb();
     #[cfg(test)]
@@ -905,17 +907,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let pools = saved(POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or(pools_for(card_gb));
     if series_s {
         match pools {
-            "a" => {
-                set("VICTORY_CARD_WC_POOL", "1277");
-                // A alone is made of 16 MiB pieces that take video memory only once the card
-                // uses them, and give it back after 10 s without a user: 640 of 1280 MB taken,
-                // standing and through a long drive (RTX 3080, 2026-12-09). Not run with B.
-                set("VICTORY_CARD_WC_POOL_CHUNK_MB", "16");
-                set("VICTORY_CARD_WC_POOL_CHUNK_SHRINK", "10");
-            }
+            "a" => set("VICTORY_CARD_WC_POOL", "1277"),
             "b" => set("VICTORY_CARD_WC_POOL", "1795"),
             "both" => set("VICTORY_CARD_WC_POOL", "1795,1277"),
             _ => {}
+        }
+        // In pieces (A alone: 640 of 1280 MB taken, standing and through a long drive).
+        if pools != "none" {
+            set("VICTORY_CARD_WC_POOL_CHUNK_MB", "16");
+            set("VICTORY_CARD_WC_POOL_CHUNK_SHRINK", "10");
         }
     } else {
         // The Series X profile's own pick (its pools are larger: A 2199 MiB,
@@ -1791,12 +1791,10 @@ fn needs_pipelines(pipelines: &Path) -> bool {
 const SERIES_X_CARD_GB: u64 = 12;
 
 /// GAME POOLS IN VIDEO MEMORY where none was picked, on a card with `gb` of
-/// its own memory (`None`: not known): both from 12 GB, A alone below.
-fn pools_for(gb: Option<u64>) -> &'static str {
-    match gb {
-        Some(gb) if gb < SERIES_X_CARD_GB => "a",
-        _ => "both",
-    }
+/// its own memory (`None`: not known): both, whatever the card (in pieces
+/// that take video memory as the card uses them; A alone below 12 GB until 2026-12-09).
+fn pools_for(_gb: Option<u64>) -> &'static str {
+    "both"
 }
 
 /// Whether a card with `gb` of its own memory starts as Series S.
@@ -2635,10 +2633,12 @@ VICTORY_MENU_ULTRA=1
             let s = run(&format!("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS={pick}\r\n"));
             assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some(sizes), "{pick}");
         }
-        // A alone: in pieces that take video memory as the card uses them.
-        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=a\r\n");
-        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB").as_deref(), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_SHRINK").as_deref()), (Some("16"), Some("10")));
-        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=both\r\n");
+        // In pieces that take video memory as the card uses them, whichever is picked.
+        for pick in ["a", "b", "both"] {
+            let s = run(&format!("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS={pick}\r\n"));
+            assert_eq!((get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB").as_deref(), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_SHRINK").as_deref()), (Some("16"), Some("10")), "{pick}");
+        }
+        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB"), None);
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\n");
         assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("1795,1277"), Some("both")));
@@ -2650,8 +2650,8 @@ VICTORY_MENU_ULTRA=1
         assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some("3679,2199"));
         assert_eq!(get(&run("VICTORY_MENU_X_CARD_POOLS=b\r\n"), "VICTORY_CARD_WC_POOL").as_deref(), Some("2414"));
         assert_eq!(get(&run(""), "VICTORY_MENU_X_CARD_POOLS").as_deref(), Some("none"));
-        // Unpicked: A alone on a card under 12 GB, both from there and where the card is not known.
-        assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["a", "a", "a", "both", "both", "both"]);
+        // Unpicked: both, whatever the card.
+        assert_eq!([Some(8), Some(10), Some(11), Some(12), Some(24), None].map(pools_for), ["both"; 6]);
         // RAY TRACING: one of the two switches, never both, over the older lines.
         let s = run("VICTORY_HW_RT=1\r\nVICTORY_MENU_RT=software\r\n");
         assert_eq!((get(&s, "VICTORY_BVH_BUILDER").as_deref(), get(&s, "VICTORY_HW_RT")), (Some("1"), None));
