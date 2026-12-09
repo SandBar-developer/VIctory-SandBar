@@ -6,6 +6,8 @@ VIctory-SandBar runs an Xbox Series X|S title's **own x86-64 executable natively
 
 Rule #1, before anything else: **nothing from the game is ever committed** — no assets, no executable bytes, no disassembly, no shader dumps, no screenshots (`docs/asset-policy.md:3-15`). The repository is text-only, enforced statically by `cargo xtask policy` and at run time by `victory_core::ensure_outside_repo`.
 
+Work that needs to know how a routine of the title works inside, or that learns from another project's code holding title material, is done **clean-room**: a reader writes a specification, a separate builder writes our code from it, and no title bytes, disassembly or title names cross between them. Read `docs/clean-room.md` before starting such work, and before reading any such material.
+
 ## Issues and pull requests
 
 These rules are for contributors' agents. The maintainer's own workflow is theirs. One person reviews every pull request, so **the best result is often a test report on an existing pull request, or nothing posted at all**.
@@ -155,6 +157,7 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or `
 |---|---|
 | `docs/architecture.md` | the authoritative 99-line overview; read it before any cross-crate change |
 | `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
+| `docs/clean-room.md` | the reader/builder method for work that touches the title's internals or code holding title material |
 | `apps/victory/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
 | `crates/victory-core/src/config.rs` | `Config::load`: env > `victory.toml` (`VICTORY_CONFIG`) > defaults |
 | `crates/victory-gpu/src/switch.rs` | `toggled!`/`asked_for!`, the only correct way to read a switch |
