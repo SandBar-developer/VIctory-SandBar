@@ -662,6 +662,7 @@ pub(crate) fn log_pool_map() {
     let (start, end) = (start as u64, end as u64);
     let held = crate::arena::mirror::pool_committed();
     let map = PoolMap::of(&MAP.read().unwrap_or_else(|e| e.into_inner()), start, end, &held);
+    log_pool_split(&MAP.read().unwrap_or_else(|e| e.into_inner()), start, end);
     let mb = |b: u64| b >> 20;
     let blk = |n: u64| (n * BLOCK) >> 20;
     tracing::info!(
@@ -694,6 +695,77 @@ pub(crate) fn log_pool_map() {
         blk(map.held[2]),
         blk(map.held[3]),
         blk(map.held[4]),
+    );
+}
+
+/// With [`log_pool_map`]: the pool as a split would see it, the allocations the CPU reads (declared 2 or
+/// 3) against the others (0 or 1). Asked 2026-12-08: could the pool be two backings, the card's memory
+/// for what the CPU does not read and the PC's for what it does.
+#[cfg(feature = "diagnostics")]
+fn log_pool_split(map: &BTreeMap<u64, Entry>, start: u64, end: u64) {
+    let n = (end - start).div_ceil(BLOCK) as usize;
+    // Per block: 1 an allocation not read, 2 one read.
+    let mut sides = vec![0u8; n];
+    // By class: allocations, bytes, the largest, and counts by size (under 64 KiB, under 1 MiB, under 16 MiB, more).
+    let mut by = [(0u64, 0u64, 0u64, [0u64; 4]); 4];
+    let (mut lowest, mut highest) = ([u64::MAX; 2], [0u64; 2]);
+    let first = map.range(..start).next_back().filter(|(_, e)| e.end > start);
+    for (&at, e) in first.into_iter().chain(map.range(start..end)) {
+        let (lo, hi) = (at.max(start), e.end.min(end));
+        if lo >= hi {
+            continue;
+        }
+        let class = usize::from(e.access & 3);
+        let len = hi - lo;
+        let c = &mut by[class];
+        c.0 += 1;
+        c.1 += len;
+        c.2 = c.2.max(len);
+        c.3[match len {
+            0..=0xffff => 0,
+            0x1_0000..=0xf_ffff => 1,
+            0x10_0000..=0xff_ffff => 2,
+            _ => 3,
+        }] += 1;
+        let side = usize::from(class >= 2);
+        lowest[side] = lowest[side].min(lo - start);
+        highest[side] = highest[side].max(hi - start);
+        for b in (lo - start) / BLOCK..=(hi - 1 - start) / BLOCK {
+            sides[b as usize] |= 1 << side;
+        }
+    }
+    let blocks = |want: u8| sides.iter().filter(|s| **s == want).count() as u64 * BLOCK >> 20;
+    // Chunks of the pool with no live allocation at all, by chunk size: what a pool made of heaps of that
+    // size could keep off the card.
+    let empty: Vec<String> = [1u64, 4, 16, 64]
+        .iter()
+        .map(|&mib| {
+            let per = (mib << 20) / BLOCK;
+            let chunks = sides.chunks(per as usize);
+            let all = chunks.len();
+            let free = sides.chunks(per as usize).filter(|c| c.iter().all(|s| *s == 0)).count();
+            format!("{mib} MiB chunks: {free} of {all} empty ({} MB)", free as u64 * mib)
+        })
+        .collect();
+    tracing::info!("heap classes over the pool, chunks with no live allocation (VICTORY_HEAP_CLASSES_POOL_MAP): {}", empty.join("; "));
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let span = |i: usize| if lowest[i] == u64::MAX { "-".to_string() } else { format!("+{:.0}..+{:.0} MB", mb(lowest[i]), mb(highest[i])) };
+    let class = |i: usize| {
+        let (n, bytes, most, sizes) = by[i];
+        format!("{n} in {:.1} MB (largest {:.1} MB; under 64 KiB {}, under 1 MiB {}, under 16 MiB {}, more {})", mb(bytes), mb(most), sizes[0], sizes[1], sizes[2], sizes[3])
+    };
+    tracing::info!(
+        "heap classes over the pool, as a split by what the CPU reads (VICTORY_HEAP_CLASSES_POOL_MAP): 64 KiB blocks with only          allocations not read {} MB, only read ones {} MB, both {} MB, none {} MB; not read lie in {}, read ones in {};          GPU-only: {}; CPU-write: {}; CPU-read: {}; both: {}",
+        blocks(1),
+        blocks(2),
+        blocks(3),
+        blocks(0),
+        span(0),
+        span(1),
+        class(0),
+        class(1),
+        class(2),
+        class(3),
     );
 }
 

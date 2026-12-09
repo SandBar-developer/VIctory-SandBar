@@ -181,6 +181,9 @@ pub(crate) struct Placed {
     /// held for as long as the placed buffer lives, and unmapped after it. The heap is the field
     /// above, so it is released before the view.
     pub(crate) keep: Option<std::sync::Arc<SectionView>>,
+    /// The use of chunks of the card pools the title memory lies in (`crate::cardpool`'s
+    /// `ChunkUse`): held for as long as the card may use the placed buffer there.
+    pub(crate) used: Option<std::sync::Arc<crate::cardpool::ChunkUse>>,
 }
 
 /// Our own mapping of one run of a title section, kept so that a heap opened on it outlives the
@@ -237,7 +240,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: None, used: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -416,7 +419,7 @@ fn place_view_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view) })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, keep: Some(view), used: None })
 }
 
 /// `VICTORY_GPU_FILL_PROBE=1` (off by default): whether the arena's windows

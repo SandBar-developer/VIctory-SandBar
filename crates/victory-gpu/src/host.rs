@@ -17347,6 +17347,7 @@ impl Meter {
         crate::resource::slot_evict_line();
         card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
+        crate::cardpool::chunks_line();
         crate::descriptor::slots::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]

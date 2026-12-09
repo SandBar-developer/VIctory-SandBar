@@ -113,6 +113,9 @@ pub(crate) struct Staging {
     /// watch (the driver's mapping takes none): the writers' notices say
     /// when it changed ([`Staging::card_seen`], `cardpool::card_generation`).
     card: Option<u64>,
+    /// The use of the card pools' chunks that memory lies in (`crate::cardpool`'s `ChunkUse`): they
+    /// keep their card memory while the texture lives.
+    _card_used: Option<std::sync::Arc<crate::cardpool::ChunkUse>>,
     /// The write notices' count over the memory when it was last detiled
     /// ([`Staging::card`]; `u64::MAX`: never).
     card_seen: std::sync::atomic::AtomicU64,
@@ -3643,11 +3646,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         crate::bink_planes::source(memory as usize, layout.size as usize)
     };
     #[cfg(windows)]
-    let card = if crate::cardpool::in_front(memory as u64, layout.size) {
-        crate::cardpool::placed_in_front(memory as u64, layout.size).map(|p| p.gpu)
+    let (card, card_used) = if crate::cardpool::in_front(memory as u64, layout.size) {
+        crate::cardpool::placed_in_front(memory as u64, layout.size).map_or((None, None), |p| (Some(p.gpu), p.used))
     } else {
-        None
+        (None, None)
     };
+    #[cfg(not(windows))]
+    let card_used = None;
     // In the arena mirrored on the card (`crate::arena::mirror`): detiled on
     // the card from the mirror, as from the card's memory, when the card's
     // way can take the texture at all (else read on the PC as before).
@@ -3831,6 +3836,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         gpu,
         card,
+        _card_used: card_used,
         card_seen: std::sync::atomic::AtomicU64::new(u64::MAX),
         pool_asked: std::sync::atomic::AtomicU64::new(0),
         ram_why,

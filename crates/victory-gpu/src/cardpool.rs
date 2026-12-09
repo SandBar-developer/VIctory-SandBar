@@ -416,6 +416,355 @@ struct Whole {
     len: u64,
     heap: ID3D12Heap,
     buffer: ID3D12Resource,
+    /// In chunks ([`chunked`]): `buffer` is a reserved buffer whose tiles are these heaps'.
+    chunks: Vec<Chunk>,
+    /// A chunk's bytes (the last may be shorter); 0 with no chunks.
+    chunk: u64,
+    /// Each chunk's live card users ([`ChunkUse`]).
+    users: std::sync::Arc<[AtomicU64]>,
+}
+
+/// One heap of an allocation made in chunks: in the card's memory mapped for the CPU at its place in the
+/// title's allocation. Evicted until the card first uses a byte of it: its mapping stands either way.
+struct Chunk {
+    heap: ID3D12Heap,
+    /// The buffer whose mapping is the title's memory (held for the mapping).
+    _mapped: ID3D12Resource,
+    resident: bool,
+    /// Since when no card user of it lives ([`ChunkUse`]), as [`shrink`] last saw.
+    quiet: Option<std::time::Instant>,
+}
+
+/// A card user of a range of an allocation made in chunks (a copy placed there, a texture detiled on
+/// the card from there): held for as long as the card may use the range. While one lives the range's
+/// chunks keep their card memory ([`shrink`]).
+pub(crate) struct ChunkUse {
+    users: std::sync::Arc<[AtomicU64]>,
+    first: usize,
+    last: usize,
+}
+
+impl Drop for ChunkUse {
+    fn drop(&mut self) {
+        for u in &self.users[self.first..=self.last] {
+            u.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// `VICTORY_CARD_WC_POOL_CHUNK_SHRINK=<seconds>` (off unless set; with `VICTORY_CARD_WC_POOL_CHUNK_MB`): a
+/// chunk with no card user ([`ChunkUse`]) for that long is evicted again. Its bytes stay, and its
+/// mapping; the card's next use makes it resident ([`make_resident`]). The seconds also cover lists
+/// in flight: a user is let go when the title lets its copy or texture go, which lists submitted
+/// just before may still read.
+fn shrink_after() -> Option<std::time::Duration> {
+    static AFTER: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WC_POOL_CHUNK_SHRINK").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|&s| s > 0.0).map(std::time::Duration::from_secs_f64)
+    })
+}
+
+/// At the frame-rate line: chunks quiet for long enough are evicted ([`shrink_after`]).
+fn shrink() {
+    let Some(after) = shrink_after() else { return };
+    let Some(host) = crate::host::host() else { return };
+    let now = std::time::Instant::now();
+    let mut wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut pinned, mut out) = (0u64, Vec::new());
+    for w in wholes.iter_mut() {
+        for (c, users) in w.chunks.iter_mut().zip(w.users.iter()) {
+            if !c.resident {
+                continue;
+            }
+            if users.load(Relaxed) != 0 {
+                c.quiet = None;
+                pinned += 1;
+            } else if now.duration_since(*c.quiet.get_or_insert(now)) >= after {
+                out.push(windows::core::Interface::cast::<ID3D12Pageable>(&c.heap).ok());
+                c.resident = false;
+                c.quiet = None;
+            }
+        }
+    }
+    CHUNKS[3].store(pinned, Relaxed);
+    if out.is_empty() {
+        return;
+    }
+    // SAFETY: our heaps; no card user of theirs has lived for `after` (under the lock users are made under).
+    match unsafe { host.device.Evict(&out) } {
+        Ok(()) => {
+            CHUNKS[0].fetch_sub(out.len() as u64, Relaxed);
+            CHUNKS[2].fetch_add(out.len() as u64, Relaxed);
+        }
+        Err(e) => crate::host::fail(format_args!("card pools in chunks: {} quiet chunks could not be evicted ({e})", out.len())),
+    }
+}
+
+/// `VICTORY_CARD_WC_POOL_CHUNK_MB=<MiB>` (off unless set; 16 asked for on 2026-12-08): a whole allocation
+/// ([`allocate`]) is made of heaps of that size, each mapped at its place, and one reserved buffer over
+/// them. A chunk holds card memory only from the card's first use of it ([`placed_in_front`]); until then
+/// it is evicted, and the title's stores into it are kept and there when it is made resident
+/// (`cardpool::tests::a_reserved_buffer_over_evicted_heaps`). Why: on the card whole the title's 1277 MiB
+/// pool costs 1277 MiB of card memory, its live allocations were 680 MB and 512 MB of it lay in 16 MiB
+/// chunks with nothing live (spin scene, RTX 3080, Series S).
+fn chunk_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WC_POOL_CHUNK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb.clamp(0, 1024) << 20)
+    })
+}
+
+/// Chunks resident now, chunks made in all, evictions of quiet chunks since the start ([`shrink`]), and
+/// resident chunks with a card user at the last line.
+static CHUNKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the frame-rate line.
+pub(crate) fn chunks_line() {
+    let all = CHUNKS[1].load(Relaxed);
+    if all == 0 {
+        return;
+    }
+    shrink();
+    let resident = CHUNKS[0].load(Relaxed);
+    tracing::info!(
+        "card pools in chunks (VICTORY_CARD_WC_POOL_CHUNK_MB={}): {resident} of {all} chunks hold card memory, {} MB; {} MB not taken; \
+         {} of them have a card user, {} evictions of quiet chunks since the start (VICTORY_CARD_WC_POOL_CHUNK_SHRINK={})",
+        chunk_bytes() >> 20,
+        resident * chunk_bytes() >> 20,
+        (all - resident) * chunk_bytes() >> 20,
+        CHUNKS[3].load(Relaxed),
+        CHUNKS[2].load(Relaxed),
+        shrink_after().map_or(0.0, |d| d.as_secs_f64())
+    );
+}
+
+/// Every free range below `target` that `len` bytes would fit in, held ([`hold_below`] without its limit).
+fn hold_all_below(target: u64, len: u64) -> Vec<u64> {
+    let mut holds = Vec::new();
+    for (start, end) in free_ranges(target, u64::MAX, u64::MAX) {
+        let start = start.next_multiple_of(GRANULE);
+        let end = end.min(target) / GRANULE * GRANULE;
+        if end > start && end - start >= len {
+            let hold = hold_at(start, end - start);
+            if hold != 0 {
+                holds.push(hold);
+            }
+        }
+    }
+    holds
+}
+
+fn release(holds: impl IntoIterator<Item = u64>) {
+    for hold in holds {
+        // SAFETY: our own reservation.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(hold as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+
+/// [`allocate`] in chunks of `chunk` bytes: the address, a heap to hold, the reserved buffer over all of
+/// it and the chunks, all evicted. `None` (said): nothing is left behind, and the allocation is made
+/// whole as before.
+fn chunked(host: &crate::host::Host, size: u64, chunk: u64) -> Option<(u64, ID3D12Heap, ID3D12Resource, Vec<Chunk>)> {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+    let began = std::time::Instant::now();
+    let device = &host.device;
+    let n = size.div_ceil(chunk);
+    let len_of = |i: u64| chunk.min(size - i * chunk);
+    // Where: the range the system gives a reservation of the whole size, then held chunk by chunk.
+    // SAFETY: a reservation of address space only.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+    if base == 0 || base + size > TOP || base % GRANULE != 0 {
+        if base != 0 {
+            // SAFETY: ours, just made.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        }
+        tracing::warn!(base = format_args!("{base:#x}"), "card pools in chunks: no range in the title's window; made whole");
+        return None;
+    }
+    // SAFETY: ours, just made.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    let mut places: Vec<u64> = (0..n).map(|i| hold_at(base + i * chunk, len_of(i))).collect();
+    if places.contains(&0) {
+        release(places.into_iter().filter(|p| *p != 0));
+        tracing::warn!("card pools in chunks: the range was taken while it was held chunk by chunk; made whole");
+        return None;
+    }
+    // Lower free ranges a chunk would fit in, and the one right below (it would join the first chunk's).
+    let mut fillers = hold_all_below(base, chunk);
+    if let Some(below) = free_right_below(base) {
+        let hold = hold_at(below, base - below);
+        if hold != 0 {
+            fillers.push(hold);
+        }
+    }
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut again = 0u32;
+    let mut failed = None;
+    let mut strays: Vec<(ID3D12Heap, ID3D12Resource)> = Vec::new();
+    'chunks: for i in 0..n {
+        let (target, len) = (base + i * chunk, len_of(i));
+        release([std::mem::take(&mut places[i as usize])]);
+        loop {
+            match front_heap(device, len) {
+                Ok((heap, buffer, at)) if at == target => {
+                    chunks.push(Chunk { heap, _mapped: buffer, resident: true, quiet: None });
+                    break;
+                }
+                Ok((heap, buffer, at)) => {
+                    again += 1;
+                    let (from, to) = (at / GRANULE * GRANULE, (at + len).next_multiple_of(GRANULE));
+                    // Landed elsewhere. Over the chunk's own place or a later one's: let go, the part
+                    // below held. Clear of them: the stray heap itself stays where it is until every
+                    // chunk is placed, so that the next one cannot land there.
+                    if to > target && from < base + size {
+                        // SAFETY: mapped when made.
+                        unsafe { buffer.Unmap(0, None) };
+                        drop((buffer, heap));
+                        let hold = if from < target { hold_at(from, target - from) } else { 0 };
+                        if hold == 0 {
+                            failed = Some(format!("chunk {i} was mapped at {at:#x}, across {target:#x}; there: {}", occupants(from, to - from)));
+                            break 'chunks;
+                        }
+                        fillers.push(hold);
+                    } else {
+                        if strays.is_empty() {
+                            tracing::info!(at = format_args!("{at:#x}"), wanted = format_args!("{target:#x}"), "card pools in chunks: a chunk's heap was mapped elsewhere; kept there and made again");
+                        }
+                        strays.push((heap, buffer));
+                    }
+                    if again > 512 {
+                        failed = Some(format!("chunk {i} was mapped at {at:#x}, not at {target:#x}, after {again} tries"));
+                        break 'chunks;
+                    }
+                }
+                Err(e) => {
+                    failed = Some(format!("no heap for chunk {i}: {e}"));
+                    break 'chunks;
+                }
+            }
+        }
+    }
+    release(fillers);
+    release(places.into_iter().filter(|p| *p != 0));
+    let stray = strays.len();
+    for (heap, buffer) in strays {
+        // SAFETY: mapped when made.
+        unsafe { buffer.Unmap(0, None) };
+        drop((buffer, heap));
+    }
+    let undo = |chunks: Vec<Chunk>| {
+        for c in &chunks {
+            // SAFETY: mapped when made.
+            unsafe { c._mapped.Unmap(0, None) };
+        }
+    };
+    if let Some(why) = failed {
+        undo(chunks);
+        tracing::warn!("card pools in chunks: {why}; made whole");
+        return None;
+    }
+    // One reserved buffer over the chunks, its tiles theirs.
+    let mut reserved: Option<ID3D12Resource> = None;
+    // SAFETY: a valid description; the out pointer is ours.
+    let made = unsafe { device.CreateReservedResource(&buffer_desc(size), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) };
+    let Some(reserved) = reserved.filter(|_| made.is_ok()) else {
+        undo(chunks);
+        tracing::warn!(error = ?made.err(), "card pools in chunks: no reserved buffer over the chunks; made whole");
+        return None;
+    };
+    let queue = host.queue();
+    let per = (chunk / GRANULE) as u32;
+    for (i, c) in chunks.iter().enumerate() {
+        let tiles = (len_of(i as u64) / GRANULE) as u32;
+        let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: i as u32 * per, Y: 0, Z: 0, Subresource: 0 };
+        let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: tiles, Height: 1, Depth: 1 };
+        let (flags, offset) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
+        // SAFETY: one region and one range, inside the buffer and the heap.
+        unsafe {
+            queue.UpdateTileMappings(&reserved, 1, Some(&coordinate), Some(&region), &c.heap, 1, Some(&flags), Some(&offset), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE)
+        };
+    }
+    // (Before any list uses it, on whichever queue: waited for here.)
+    // SAFETY: a fence of ours on the host's queue; waited for once.
+    let waited = unsafe {
+        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).and_then(|fence| {
+            queue.Signal(&fence, 1)?;
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+            fence.SetEventOnCompletion(1, event)?;
+            windows::Win32::System::Threading::WaitForSingleObject(event, 10_000);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            Ok(())
+        })
+    };
+    if let Err(e) = waited {
+        undo(chunks);
+        tracing::warn!(%e, "card pools in chunks: the reserved buffer's mapping could not be waited for; made whole");
+        return None;
+    }
+    // Nothing uses them yet: all evicted, their mappings stand.
+    let all: Vec<Option<ID3D12Pageable>> = chunks.iter().map(|c| windows::core::Interface::cast::<ID3D12Pageable>(&c.heap).ok()).collect();
+    // (`VICTORY_CARD_WC_POOL_CHUNK_EVICT=0`, a test: the chunks are made and all keep their card memory.)
+    let evict = std::env::var_os("VICTORY_CARD_WC_POOL_CHUNK_EVICT").is_none_or(|v| v != "0");
+    // SAFETY: our heaps; nothing of theirs is on a queue.
+    match if evict { unsafe { device.Evict(&all) } } else { Err(windows::core::Error::empty()) } {
+        Ok(()) => chunks.iter_mut().for_each(|c| c.resident = false),
+        Err(e) => tracing::warn!(%e, evict, "card pools in chunks: the chunks are not evicted; all hold card memory"),
+    }
+    CHUNKS[1].fetch_add(n, Relaxed);
+    CHUNKS[0].fetch_add(chunks.iter().filter(|c| c.resident).count() as u64, Relaxed);
+    tracing::info!(
+        at = format_args!("{base:#x}"),
+        size = format_args!("{size:#x}"),
+        chunks = n,
+        chunk_mb = chunk >> 20,
+        again,
+        stray,
+        ms = began.elapsed().as_millis() as u64,
+        "card pools in chunks: the title's allocation made of heaps in the card's memory mapped for the CPU, each at its place, all evicted until the card uses them (VICTORY_CARD_WC_POOL_CHUNK_MB)"
+    );
+    let heap = chunks[0].heap.clone();
+    Some((base, heap, reserved, chunks))
+}
+
+/// The card is about to use `[start, start + len)` of `w`: its chunks hold card memory from now on, for
+/// as long as what is returned lives (and [`shrink_after`] more).
+fn make_resident(w: &mut Whole, start: u64, len: u64) -> Option<std::sync::Arc<ChunkUse>> {
+    if w.chunks.is_empty() {
+        return None;
+    }
+    let first = ((start - w.base) / w.chunk) as usize;
+    let last = (((start + len.max(1) - 1 - w.base) / w.chunk) as usize).min(w.chunks.len() - 1);
+    for u in &w.users[first..=last] {
+        u.fetch_add(1, Relaxed);
+    }
+    // The widest use so far, said once each time it grows past 4 chunks: one user over many chunks pins them all.
+    static WIDEST: AtomicU64 = AtomicU64::new(4);
+    let wide = (last - first + 1) as u64;
+    if wide > WIDEST.fetch_max(wide, Relaxed) {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len = format_args!("{len:#x}"),
+            chunks = wide,
+            from = %std::backtrace::Backtrace::force_capture().to_string().lines().filter(|l| l.contains("victory_gpu::")).take(6).map(str::trim).collect::<Vec<_>>().join(" < "),
+            "card pools in chunks: a card user over many chunks"
+        );
+    }
+    let used = Some(std::sync::Arc::new(ChunkUse { users: w.users.clone(), first, last }));
+    if w.chunks[first..=last].iter().all(|c| c.resident) {
+        return used;
+    }
+    let Some(host) = crate::host::host() else { return used };
+    let wanted: Vec<Option<ID3D12Pageable>> =
+        w.chunks[first..=last].iter().filter(|c| !c.resident).map(|c| windows::core::Interface::cast::<ID3D12Pageable>(&c.heap).ok()).collect();
+    // SAFETY: our heaps.
+    match unsafe { host.device.MakeResident(&wanted) } {
+        Ok(()) => {
+            CHUNKS[0].fetch_add(wanted.len() as u64, Relaxed);
+            w.chunks[first..=last].iter_mut().for_each(|c| c.resident = true);
+        }
+        Err(e) => crate::host::fail(format_args!("card pools in chunks: {} chunks could not be made resident ({e})", wanted.len())),
+    }
+    used
 }
 
 static WHOLES: Mutex<Vec<Whole>> = Mutex::new(Vec::new());
@@ -492,12 +841,17 @@ pub fn allocate(size: u64, protect: u32) -> Option<u64> {
         return None;
     }
     let host = crate::host::host()?;
-    let (heap, buffer, at) = match front_heap(&host.device, size.next_multiple_of(64 << 10)) {
-        Ok(made) => made,
-        Err(e) => {
-            tracing::warn!(%e, size, "card pools: no heap in the card's memory for a whole allocation; made as always (VICTORY_CARD_WC_POOL)");
-            return None;
-        }
+    let rounded = size.next_multiple_of(64 << 10);
+    let in_chunks = if chunk_bytes() != 0 && rounded > chunk_bytes() { chunked(host, rounded, chunk_bytes()) } else { None };
+    let (heap, buffer, at, chunks) = match in_chunks {
+        Some((at, heap, buffer, chunks)) => (heap, buffer, at, chunks),
+        None => match front_heap(&host.device, rounded) {
+            Ok((heap, buffer, at)) => (heap, buffer, at, Vec::new()),
+            Err(e) => {
+                tracing::warn!(%e, size, "card pools: no heap in the card's memory for a whole allocation; made as always (VICTORY_CARD_WC_POOL)");
+                return None;
+            }
+        },
     };
     if at + size > TOP {
         tracing::warn!(at = format_args!("{at:#x}"), size, "card pools: the card's memory is mapped above the title's window; made as always (VICTORY_CARD_WC_POOL)");
@@ -505,7 +859,9 @@ pub fn allocate(size: u64, protect: u32) -> Option<u64> {
     }
     crate::host::name(&buffer, || format!("title allocation {at:#x}+{size:#x} in the card's memory, mapped"));
     let mut wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
-    wholes.push(Whole { base: at, len: size, heap, buffer });
+    let chunk = if chunks.is_empty() { 0 } else { chunk_bytes() };
+    let users = (0..chunks.len()).map(|_| AtomicU64::new(0)).collect();
+    wholes.push(Whole { base: at, len: size, heap, buffer, chunks, chunk, users });
     let lo = wholes.iter().map(|w| w.base).min().unwrap_or(0);
     let hi = wholes.iter().map(|w| w.base + w.len).max().unwrap_or(0);
     WHOLE_SPAN[1].store(hi, Relaxed);
@@ -1470,12 +1826,13 @@ pub(crate) fn lead_buffer(size: u64) -> Option<ID3D12Resource> {
 /// `crate::shadow`'s: the title's bytes are the card's).
 pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     if in_whole(start, len) {
-        let wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
-        let w = wholes.iter().find(|w| start >= w.base && start + len.max(1) <= w.base + w.len)?;
+        let mut wholes = WHOLES.lock().unwrap_or_else(|e| e.into_inner());
+        let w = wholes.iter_mut().find(|w| start >= w.base && start + len.max(1) <= w.base + w.len)?;
+        let used = make_resident(w, start, len);
         let bias = start - w.base;
         // SAFETY: a live buffer.
         let gpu = unsafe { w.buffer.GetGPUVirtualAddress() } + bias;
-        return Some(crate::inplace::Placed { buffer: w.buffer.clone(), heap: w.heap.clone(), gpu, bias, keep: None });
+        return Some(crate::inplace::Placed { buffer: w.buffer.clone(), heap: w.heap.clone(), gpu, bias, keep: None, used });
     }
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.as_ref()?;
@@ -1485,19 +1842,19 @@ pub(crate) fn placed_in_front(start: u64, len: u64) -> Option<crate::inplace::Pl
     {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-        return Some(crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias, keep: None });
+        return Some(crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias, keep: None, used: None });
     }
     if let Some((heap, buffer)) = &pool.back_in_place
         && let Some(bias) = front_bias(pool.base + pool.front, pool.back, start, len)
     {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
-        return Some(crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias, keep: None });
+        return Some(crate::inplace::Placed { buffer: buffer.clone(), heap: heap.clone(), gpu, bias, keep: None, used: None });
     }
     let bias = front_bias(pool.base, pool.front, start, len)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.front_buffer.GetGPUVirtualAddress() } + bias;
-    Some(crate::inplace::Placed { buffer: pool.front_buffer.clone(), heap: pool.front_heap.clone(), gpu, bias, keep: None })
+    Some(crate::inplace::Placed { buffer: pool.front_buffer.clone(), heap: pool.front_heap.clone(), gpu, bias, keep: None, used: None })
 }
 
 /// Where title memory `[start, start + len)` lies in a front of `front` bytes
@@ -1868,6 +2225,376 @@ mod tests {
             back_buffer.Unmap(0, None);
             front_buffer.Unmap(0, None);
         }
+    }
+
+    /// The card's memory this process uses, MB (the adapter's own segment).
+    fn card_mb(device: &ID3D12Device) -> f64 {
+        use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+        // SAFETY: plain DXGI calls; the out pointer is ours.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return -1.0 };
+            let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()) else { return -1.0 };
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).is_err() {
+                return -1.0;
+            }
+            info.CurrentUsage as f64 / (1 << 20) as f64
+        }
+    }
+
+    /// Whether a heap of the card's memory mapped for the CPU can give its card memory back while its
+    /// mapping stays (`Evict`), and take it again (`MakeResident`): asked 2026-12-08, for a pool made of
+    /// such heaps at fixed addresses of which only those in use hold card memory.
+    #[test]
+    #[ignore = "needs a card with a resizable BAR; takes 1 GiB of the card's memory"]
+    fn evicted_upload_heaps_keep_their_mapping() {
+        const CHUNK: u64 = 256 << 20;
+        const CHUNKS: usize = 4;
+        say("---- evict test starts");
+        let Some(device) = device() else {
+            say("no device");
+            return;
+        };
+        let mut gpu = Gpu::new(&device).expect("a queue");
+        let wait = |what: &str, device: &ID3D12Device| {
+            let mut last = card_mb(device);
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                last = card_mb(device);
+            }
+            say(&format!("card memory {what}: {last:.0} MB"));
+            last
+        };
+        let before = wait("before any heap", &device);
+        let mut chunks = Vec::new();
+        for i in 0..CHUNKS {
+            let began = std::time::Instant::now();
+            let heap = make_heap(&device, D3D12_HEAP_TYPE_GPU_UPLOAD, CHUNK).expect("a GPU upload heap");
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a buffer over the whole heap; the out pointer is ours.
+            unsafe { device.CreatePlacedResource(&heap, 0, &buffer_desc(CHUNK), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.expect("a placed buffer");
+            let buffer = buffer.expect("a placed buffer");
+            let mut at = std::ptr::null_mut();
+            // SAFETY: our buffer, mapped whole while the test runs.
+            unsafe { buffer.Map(0, None, Some(&mut at)) }.expect("mapped");
+            let made = began.elapsed();
+            // A word every 4 KiB: the chunk's number and the page's.
+            for page in 0..CHUNK / 4096 {
+                // SAFETY: inside the mapping.
+                unsafe { (at as *mut u64).byte_add((page * 4096) as usize).write_volatile((i as u64) << 32 | page) };
+            }
+            say(&format!("chunk {i}: made and mapped at {:#x} in {:.1} ms, filled in {:.1} ms", at as usize, made.as_secs_f64() * 1e3, (began.elapsed() - made).as_secs_f64() * 1e3));
+            chunks.push((heap, buffer, at as usize));
+        }
+        let full = wait("with four heaps", &device);
+        // All but the first are evicted.
+        let pageables: Vec<Option<ID3D12Pageable>> = chunks[1..].iter().map(|c| c.0.cast::<ID3D12Pageable>().ok()).collect();
+        let began = std::time::Instant::now();
+        // SAFETY: our heaps; nothing of theirs is on the queue.
+        let evicted = unsafe { device.Evict(&pageables) };
+        say(&format!("Evict of {} heaps: {evicted:?} in {:.2} ms", pageables.len(), began.elapsed().as_secs_f64() * 1e3));
+        let after = wait("after the evict", &device);
+        // The mappings: read what was there, write anew.
+        let mut read_ok = true;
+        let began = std::time::Instant::now();
+        for (i, c) in chunks.iter().enumerate().skip(1) {
+            for page in (0..CHUNK / 4096).step_by(97) {
+                // SAFETY: inside the mapping, if it still stands (the test's question).
+                let p = unsafe { (c.2 as *mut u64).byte_add((page * 4096) as usize) };
+                // SAFETY: as above.
+                read_ok &= unsafe { p.read_volatile() } == (i as u64) << 32 | page;
+                // SAFETY: as above.
+                unsafe { p.add(1).write_volatile(0xE71C_7ED0 ^ page) };
+            }
+        }
+        say(&format!("evicted heaps through their mappings: old bytes as written {read_ok}, new bytes stored, {:.1} ms", began.elapsed().as_secs_f64() * 1e3));
+        let touched = wait("after touching the evicted heaps", &device);
+        let began = std::time::Instant::now();
+        // SAFETY: our heaps.
+        let resident = unsafe { device.MakeResident(&pageables[..1]) };
+        say(&format!("MakeResident of one heap: {resident:?} in {:.2} ms", began.elapsed().as_secs_f64() * 1e3));
+        let back = wait("with one heap resident again", &device);
+        // The card reads the heap made resident: both the bytes from before the evict and those stored while evicted.
+        let down = committed(&device, D3D12_HEAP_TYPE_READBACK, 1 << 20, D3D12_RESOURCE_STATE_COPY_DEST).expect("a read-back buffer");
+        let source = chunks[1].1.clone();
+        let ran = gpu.run(|l| {
+            // SAFETY: an open list of ours; ranges inside the buffers.
+            unsafe { l.CopyBufferRegion(&down, 0, &source, 0, 1 << 20) };
+        });
+        let mut seen = std::ptr::null_mut();
+        // SAFETY: our buffer; read after the card is done.
+        unsafe { down.Map(0, None, Some(&mut seen)) }.expect("mapped");
+        // SAFETY: inside the megabyte copied.
+        let (old, new) = unsafe { ((seen as *const u64).read_volatile(), (seen as *const u64).add(1).read_volatile()) };
+        say(&format!(
+            "the card's copy of the heap made resident ran {ran}: first word {old:#x} (wanted {:#x}), the word stored while evicted {new:#x} (wanted {:#x})",
+            1u64 << 32,
+            0xE71C_7ED0u64
+        ));
+        // SAFETY: our device.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        say(&format!(
+            "summary: card memory before {before:.0}, four heaps {full:.0}, three evicted {after:.0}, touched {touched:.0}, one resident again {back:.0} MB; the device: {removed:?}"
+        ));
+        for c in &chunks {
+            // SAFETY: mapped when made.
+            unsafe { c.1.Unmap(0, None) };
+        }
+    }
+
+    /// Stores through the mapping while the heap's card memory comes and goes: one thread stores a
+    /// count in every page and checks the count it stored the pass before; this one makes the heaps
+    /// resident and evicts them. A store lost or a page read stale is counted, with the state the
+    /// heap was in. Asked 2026-12-09: the title stopped at its own check with the pool in evicted chunks.
+    #[test]
+    #[ignore = "needs a card with a resizable BAR"]
+    fn stores_while_heaps_come_and_go() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        const CHUNK: u64 = 16 << 20;
+        const CHUNKS: usize = 8;
+        say("---- stores while heaps come and go starts");
+        let Some(device) = device() else {
+            say("no device");
+            return;
+        };
+        let mut chunks = Vec::new();
+        for _ in 0..CHUNKS {
+            let heap = make_heap(&device, D3D12_HEAP_TYPE_GPU_UPLOAD, CHUNK).expect("a GPU upload heap");
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a buffer over the whole heap; the out pointer is ours.
+            unsafe { device.CreatePlacedResource(&heap, 0, &buffer_desc(CHUNK), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.expect("a placed buffer");
+            let buffer = buffer.expect("a placed buffer");
+            let mut at = std::ptr::null_mut();
+            // SAFETY: our buffer, mapped whole while the test runs.
+            unsafe { buffer.Map(0, None, Some(&mut at)) }.expect("mapped");
+            chunks.push((heap, buffer, at as usize));
+        }
+        let pageables: Vec<Option<ID3D12Pageable>> = chunks.iter().map(|c| c.0.cast::<ID3D12Pageable>().ok()).collect();
+        // SAFETY: our heaps; nothing of theirs is on a queue.
+        say(&format!("Evict of all: {:?}", unsafe { device.Evict(&pageables) }));
+        // 0 evicted, 1 changing, 2 resident: what this thread last did to each heap.
+        static STATE: [AtomicU64; CHUNKS] = [const { AtomicU64::new(0) }; CHUNKS];
+        static WRONG: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let places: Vec<usize> = chunks.iter().map(|c| c.2).collect();
+        let writer = std::thread::spawn(move || {
+            let mut pass = 0u64;
+            while !STOP.load(Relaxed) {
+                for (i, &at) in places.iter().enumerate() {
+                    for page in 0..CHUNK / 4096 {
+                        // SAFETY: inside the mapping.
+                        let p = unsafe { (at as *mut u64).byte_add((page * 4096) as usize) };
+                        let before = STATE[i].load(Relaxed);
+                        // SAFETY: as above.
+                        let seen = unsafe { p.read_volatile() };
+                        if pass != 0 && seen != (pass - 1) << 32 | page {
+                            let after = STATE[i].load(Relaxed);
+                            WRONG[if before != after { 1 } else { before as usize }].fetch_add(1, Relaxed);
+                        }
+                        // SAFETY: as above.
+                        unsafe { p.write_volatile(pass << 32 | page) };
+                    }
+                }
+                pass += 1;
+                PASSES.store(pass, Relaxed);
+            }
+        });
+        let mut longest = 0.0f64;
+        for round in 0..6 {
+            for (i, p) in pageables.iter().enumerate() {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                STATE[i].store(1, Relaxed);
+                let began = std::time::Instant::now();
+                // SAFETY: our heap.
+                let r = unsafe { if round % 2 == 0 { device.MakeResident(std::slice::from_ref(p)) } else { device.Evict(std::slice::from_ref(p)) } };
+                longest = longest.max(began.elapsed().as_secs_f64() * 1e3);
+                assert!(r.is_ok(), "{r:?}");
+                STATE[i].store(if round % 2 == 0 { 2 } else { 0 }, Relaxed);
+            }
+            say(&format!(
+                "round {round} ({}): passes {}, wrong pages while evicted {}, while changing {}, while resident {}",
+                if round % 2 == 0 { "made resident" } else { "evicted" },
+                PASSES.load(Relaxed),
+                WRONG[0].load(Relaxed),
+                WRONG[1].load(Relaxed),
+                WRONG[2].load(Relaxed)
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        STOP.store(true, Relaxed);
+        writer.join().expect("the writer");
+        // SAFETY: our device.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        say(&format!(
+            "summary: passes {}, wrong pages while evicted {}, while changing {}, while resident {}; longest call {longest:.2} ms; the device: {removed:?}",
+            PASSES.load(Relaxed),
+            WRONG[0].load(Relaxed),
+            WRONG[1].load(Relaxed),
+            WRONG[2].load(Relaxed)
+        ));
+        for c in &chunks {
+            // SAFETY: mapped when made.
+            unsafe { c.1.Unmap(0, None) };
+        }
+    }
+
+    /// File reads straight into an evicted heap's mapping, as the title's loading does into its pool:
+    /// through the file cache and past it (the kernel locks the pages for the latter). Asked
+    /// 2026-12-09: the title stopped at its own check while loading with the pool in evicted chunks.
+    #[test]
+    #[ignore = "needs a card with a resizable BAR"]
+    fn file_reads_into_an_evicted_heap() {
+        use std::io::{Read, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        const CHUNK: u64 = 16 << 20;
+        const LEN: usize = 4 << 20;
+        say("---- file reads into an evicted heap starts");
+        let Some(device) = device() else {
+            say("no device");
+            return;
+        };
+        let path = std::env::temp_dir().join("victory-evict-read-test.bin");
+        let bytes: Vec<u8> = (0..LEN).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
+        std::fs::File::create(&path).and_then(|mut f| f.write_all(&bytes)).expect("the test file");
+        for (what, evict) in [("resident", false), ("evicted", true)] {
+            let heap = make_heap(&device, D3D12_HEAP_TYPE_GPU_UPLOAD, CHUNK).expect("a GPU upload heap");
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: a buffer over the whole heap; the out pointer is ours.
+            unsafe { device.CreatePlacedResource(&heap, 0, &buffer_desc(CHUNK), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.expect("a placed buffer");
+            let buffer = buffer.expect("a placed buffer");
+            let mut at = std::ptr::null_mut();
+            // SAFETY: our buffer, mapped whole while the test runs.
+            unsafe { buffer.Map(0, None, Some(&mut at)) }.expect("mapped");
+            let pageable = [heap.cast::<ID3D12Pageable>().ok()];
+            if evict {
+                // SAFETY: our heap; nothing of its is on a queue.
+                unsafe { device.Evict(&pageable) }.expect("evicted");
+            }
+            for (way, flags) in [("through the file cache", 0u32), ("past the file cache", 0x2000_0000)] {
+                // SAFETY: inside the mapping; nothing else uses it.
+                let into = unsafe { std::slice::from_raw_parts_mut((at as *mut u8).add(1 << 20), LEN) };
+                into.fill(0);
+                let read = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path).and_then(|mut f| f.read_exact(into));
+                let same = into[..] == bytes[..];
+                say(&format!("{what} heap, read {way}: {read:?}, bytes as in the file {same}"));
+            }
+            if evict {
+                // SAFETY: our heap.
+                unsafe { device.MakeResident(&pageable) }.expect("resident");
+                // SAFETY: inside the mapping.
+                let into = unsafe { std::slice::from_raw_parts((at as *const u8).add(1 << 20), LEN) };
+                say(&format!("made resident again: bytes as in the file {}", into[..] == bytes[..]));
+            }
+            // SAFETY: mapped above.
+            unsafe { buffer.Unmap(0, None) };
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// As a pool in chunks would be: one reserved buffer whose tiles are four mapped heaps, three of them
+    /// evicted. The card uses the resident part, then a part made resident again, whose bytes were stored
+    /// while it was evicted, and writes there; the CPU reads that through the mapping.
+    #[test]
+    #[ignore = "needs a card with a resizable BAR"]
+    fn a_reserved_buffer_over_evicted_heaps() {
+        const CHUNK: u64 = 16 << 20;
+        const CHUNKS: u64 = 4;
+        say("---- reserved buffer over evicted heaps starts");
+        let Some(device) = device() else {
+            say("no device");
+            return;
+        };
+        let mut gpu = Gpu::new(&device).expect("a queue");
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: a valid description; the out pointer is ours.
+        unsafe { device.CreateReservedResource(&buffer_desc(CHUNK * CHUNKS), D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.expect("a reserved buffer");
+        let reserved = reserved.expect("a reserved buffer");
+        let mut chunks = Vec::new();
+        let began = std::time::Instant::now();
+        for i in 0..CHUNKS {
+            let (heap, buffer, at) = front_heap(&device, CHUNK).expect("a mapped heap");
+            let tiles = (CHUNK / TILE) as u32;
+            let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: i as u32 * tiles, Y: 0, Z: 0, Subresource: 0 };
+            let region = D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), Width: tiles, Height: 1, Depth: 1 };
+            let (flags, offset) = (D3D12_TILE_RANGE_FLAG_NONE, 0u32);
+            // SAFETY: one region and one range, inside the buffer and the heap.
+            unsafe {
+                gpu.queue.UpdateTileMappings(&reserved, 1, Some(&coordinate), Some(&region), &heap, 1, Some(&flags), Some(&offset), Some(&tiles), D3D12_TILE_MAPPING_FLAG_NONE)
+            };
+            chunks.push((heap, buffer, at as usize));
+        }
+        assert!(gpu.run(|_| {}), "the tile mappings were not done in 5 s");
+        say(&format!("{CHUNKS} heaps of {} MiB made, mapped and tiled in {:.1} ms", CHUNK >> 20, began.elapsed().as_secs_f64() * 1e3));
+        let pageable = |i: usize| vec![chunks[i].0.cast::<ID3D12Pageable>().ok()];
+        let evicted: Vec<Option<ID3D12Pageable>> = (1..CHUNKS as usize).flat_map(pageable).collect();
+        // SAFETY: our heaps; nothing of theirs is on the queue.
+        say(&format!("Evict of three: {:?}", unsafe { device.Evict(&evicted) }));
+        // The CPU stores into the resident heap and into an evicted one.
+        for (i, word) in [(0usize, 0x1111_0000u64), (2, 0x2222_0000)] {
+            for page in 0..CHUNK / 4096 {
+                // SAFETY: inside the mapping.
+                unsafe { (chunks[i].2 as *mut u64).byte_add((page * 4096) as usize).write_volatile(word | page) };
+            }
+        }
+        let down = committed(&device, D3D12_HEAP_TYPE_READBACK, 1 << 20, D3D12_RESOURCE_STATE_COPY_DEST).expect("a read-back buffer");
+        let up = committed(&device, D3D12_HEAP_TYPE_UPLOAD, 1 << 20, D3D12_RESOURCE_STATE_GENERIC_READ).expect("a source");
+        let mut src = std::ptr::null_mut();
+        // SAFETY: our buffer.
+        unsafe { up.Map(0, None, Some(&mut src)) }.expect("mapped");
+        // SAFETY: inside the megabyte.
+        unsafe { (src as *mut u64).write_volatile(0xCA5D_0000) };
+        let read = |gpu: &mut Gpu, offset: u64| -> (bool, u64) {
+            let ran = gpu.run(|l| {
+                // SAFETY: an open list of ours; ranges inside the buffers.
+                unsafe { l.CopyBufferRegion(&down, 0, &reserved, offset, 1 << 20) };
+            });
+            let mut seen = std::ptr::null_mut();
+            // SAFETY: our buffer; read after the card is done.
+            if unsafe { down.Map(0, None, Some(&mut seen)) }.is_err() {
+                return (false, 0);
+            }
+            // SAFETY: inside the megabyte copied.
+            let word = unsafe { (seen as *const u64).read_volatile() };
+            // SAFETY: mapped above.
+            unsafe { down.Unmap(0, None) };
+            (ran, word)
+        };
+        let (ran, word) = read(&mut gpu, 0);
+        say(&format!("the card read the resident chunk through the reserved buffer, three others evicted: ran {ran}, word {word:#x} (wanted 0x11110000)"));
+        // SAFETY: our device.
+        say(&format!("the device after that: {:?}", unsafe { device.GetDeviceRemovedReason() }));
+        let began = std::time::Instant::now();
+        // SAFETY: our heap.
+        let resident = unsafe { device.MakeResident(&pageable(2)) };
+        let made = began.elapsed();
+        let (ran, word) = read(&mut gpu, 2 * CHUNK);
+        say(&format!(
+            "chunk 2 made resident ({resident:?}, {:.2} ms; with the card's first read {:.2} ms): ran {ran}, word {word:#x} (wanted 0x22220000)",
+            made.as_secs_f64() * 1e3,
+            began.elapsed().as_secs_f64() * 1e3
+        ));
+        // The card writes into it; the CPU reads that through the mapping.
+        let ran = gpu.run(|l| {
+            // SAFETY: an open list of ours; ranges inside the buffers.
+            unsafe { l.CopyBufferRegion(&reserved, 2 * CHUNK + 4096, &up, 0, 4096) };
+        });
+        // SAFETY: inside the mapping.
+        let word = unsafe { (chunks[2].2 as *const u64).byte_add(4096).read_volatile() };
+        say(&format!("the card wrote into chunk 2: ran {ran}; the CPU reads {word:#x} there (wanted 0xca5d0000)"));
+        // Evicted again, stored into, resident again: the store is there.
+        // SAFETY: our heap; the queue is idle.
+        let again = unsafe { device.Evict(&pageable(2)) };
+        // SAFETY: inside the mapping.
+        unsafe { (chunks[2].2 as *mut u64).write_volatile(0x3333_0000) };
+        // SAFETY: our heap.
+        let back = unsafe { device.MakeResident(&pageable(2)) };
+        let (ran, word) = read(&mut gpu, 2 * CHUNK);
+        say(&format!("chunk 2 evicted again ({again:?}), stored into, resident again ({back:?}): ran {ran}, word {word:#x} (wanted 0x33330000)"));
+        // SAFETY: our device.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        say(&format!("the device at the end: {removed:?}"));
+        assert!(removed.is_ok());
     }
 
     #[test]

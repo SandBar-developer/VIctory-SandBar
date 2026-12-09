@@ -403,10 +403,11 @@ the time. It is now off unless asked for, as the other diagnostics are.
 
 | Title memory | Size | Where it lives with the fork's defaults | How the card sees CPU writes | How the CPU sees GPU writes |
 |---|---|---|---|---|
-| Card pools: lead (descriptor heap) | 38 MiB | PC memory, with a copy for the GPU | heap hooks tell the records written; guards on the heap | as before (compare and landing) |
+| Card pools: lead (descriptor heap) | 38 MiB | PC memory, read by the card in place (a heap of ours mapped at the lead's address) | none: no copy | none: shaders write it in place |
 | Card pools: write-combined part | 47 MiB | **card memory, mapped for the CPU through the BAR** | the title's stores are already there | (title does not read it) |
 | Card pools: cached back | 100 MiB | PC memory, read by the card in place (`VICTORY_POOL_BACK_IN_PLACE`) | none: no copy | none: shaders write it in place |
-| Write-combined GPU pool | 1277 MiB | PC memory, **mirrored** in reserved card buffers; textures over it detiled from the mirror | one write-watch sweep and batched upload per submission | not copied back (`VICTORY_POOL_BACK=0`); the GPU's own readers see the mirror |
+| Write-combined GPU pool, mirrored (pools setting NONE or B) | 1277 MiB | PC memory, **mirrored** in reserved card buffers; textures over it detiled from the mirror | one write-watch sweep and batched upload per submission | not copied back (`VICTORY_POOL_BACK=0`); the GPU's own readers see the mirror |
+| Write-combined GPU pool, in video memory (`victory play`'s pools setting A, the default under 12 GB; `VICTORY_CARD_WC_POOL=1277`) | 1277 MiB | **card memory, mapped for the CPU through the BAR**: 80 heaps of 16 MiB, each at its place, under one reserved buffer (`VICTORY_CARD_WC_POOL_CHUNK_MB=16`). A heap is evicted until the card first uses a byte of it, and again after 10 s with no card user (`VICTORY_CARD_WC_POOL_CHUNK_SHRINK=10`); its mapping and bytes stay either way. 640 MB resident in the city | the title's stores are already there | the title reads the card's memory through the mapping (~540 ns a load) |
 | GPU arena | 16 GiB reserved | PC memory, with copies for the GPU | refreshed from the writers' notices only | (title does not read it back) |
 | Cached GPU memory the title reads back | varies | PC memory, **opened in place** as a host heap | (the card reads it in place) | the GPU writes it in place, nothing to land |
 | The rest | | PC memory, with copies for the GPU (the shadow) as before | write watch and refresh at submission | compare and landing as before |

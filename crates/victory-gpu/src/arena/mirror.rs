@@ -1846,7 +1846,7 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
     COUNTS[BUFFERS].fetch_add(1, Relaxed);
     note_kind(&BUFFER_TILES, start, len);
     note_use(start, len, 0);
-    Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None })
+    Some(crate::inplace::Placed { buffer: window.buffer.clone(), heap, gpu: window.gpu + bias, bias, keep: None, used: None })
 }
 
 /// A texture's memory `[start, start + len)` in the arena: the card's

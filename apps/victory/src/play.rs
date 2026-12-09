@@ -905,7 +905,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let pools = saved(POOLS).filter(|p| ["none", "a", "b", "both"].contains(p)).unwrap_or(pools_for(card_gb));
     if series_s {
         match pools {
-            "a" => set("VICTORY_CARD_WC_POOL", "1277"),
+            "a" => {
+                set("VICTORY_CARD_WC_POOL", "1277");
+                // A alone is made of 16 MiB pieces that take video memory only once the card
+                // uses them, and give it back after 10 s without a user: 640 of 1280 MB taken,
+                // standing and through a long drive (RTX 3080, 2026-12-09). Not run with B.
+                set("VICTORY_CARD_WC_POOL_CHUNK_MB", "16");
+                set("VICTORY_CARD_WC_POOL_CHUNK_SHRINK", "10");
+            }
             "b" => set("VICTORY_CARD_WC_POOL", "1795"),
             "both" => set("VICTORY_CARD_WC_POOL", "1795,1277"),
             _ => {}
@@ -2628,6 +2635,11 @@ VICTORY_MENU_ULTRA=1
             let s = run(&format!("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS={pick}\r\n"));
             assert_eq!(get(&s, "VICTORY_CARD_WC_POOL").as_deref(), Some(sizes), "{pick}");
         }
+        // A alone: in pieces that take video memory as the card uses them.
+        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=a\r\n");
+        assert_eq!((get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB").as_deref(), get(&s, "VICTORY_CARD_WC_POOL_CHUNK_SHRINK").as_deref()), (Some("16"), Some("10")));
+        let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=both\r\n");
+        assert_eq!(get(&s, "VICTORY_CARD_WC_POOL_CHUNK_MB"), None);
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\n");
         assert_eq!((get(&s, "VICTORY_CARD_WC_POOL").as_deref(), get(&s, "VICTORY_MENU_CARD_POOLS").as_deref()), (Some("1795,1277"), Some("both")));
         let s = run("VICTORY_MENU_CONSOLE=series-s\r\nVICTORY_MENU_CARD_POOLS=none\r\n");

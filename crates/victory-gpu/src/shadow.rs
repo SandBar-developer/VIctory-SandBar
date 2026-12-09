@@ -172,6 +172,9 @@ pub(crate) struct Shadow {
     /// With `place`: the view of ours the heap was opened on, held so the section's pages stay
     /// alive while a placed buffer does ([`crate::inplace::SectionView`]).
     place_keep: Option<std::sync::Arc<crate::inplace::SectionView>>,
+    /// The use of the card pools' chunks the memory lies in (`crate::cardpool`'s `ChunkUse`): they
+    /// keep their card memory while this copy lives.
+    _place_used: Option<std::sync::Arc<crate::cardpool::ChunkUse>>,
     /// Bytes of this copy whose GPU-visible side is system memory because no device-local side
     /// was made, and why ([`crate::residency::Fallback`]); counted in [`crate::residency`] while
     /// the copy lives. 0 when the GPU-visible side is device-local (or the copy is placed).
@@ -6368,6 +6371,7 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
         shadow.place_keep = placed.keep;
+        shadow._place_used = placed.used;
         #[cfg(feature = "diagnostics")]
         if crate::cpunewer::on() {
             crate::cpunewer::placed(start as usize, (start + len) as usize);
@@ -6628,6 +6632,7 @@ impl Shadow {
             mapped: false,
             place: None,
             place_keep: None,
+            _place_used: None,
             fallback: (0, crate::residency::Fallback::ViewCopy),
             before_me: Mutex::default(),
             taken_over: Default::default(),
@@ -10829,7 +10834,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             {
                 // SAFETY: a live buffer.
                 let gpu = unsafe { reserved.GetGPUVirtualAddress() };
-                let placed = crate::inplace::Placed { buffer: reserved, heap, gpu, bias: 0, keep: None };
+                let placed = crate::inplace::Placed { buffer: reserved, heap, gpu, bias: 0, keep: None, used: None };
                 let mut shadow = Shadow::placed(placed, key.0, len, false);
                 shadow.parts = lead.into_iter().chain(back).collect();
                 let shadow = Arc::new(shadow);
