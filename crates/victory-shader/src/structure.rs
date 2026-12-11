@@ -520,6 +520,22 @@ pub fn structure_wide_host(
     wide: &HashSet<usize>,
     host: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
+    // Every walk below uses a successor from an exit to index something the length of the block
+    // list - `reverse_postorder`'s `seen[s]`, `irreducible_edge`'s `index[s]` and the dataflow
+    // graph's `incoming[s]` are three - so a program whose exit names a block outside it panicked
+    // in whichever walk it reached first (`index out of bounds: the len is 1 but the index is
+    // 9999`, from `lower/tests.rs`'s reproduction). Checked here rather than in `structure`
+    // because `emit/mod.rs` calls `structure_wide` and this function directly, and a check in the
+    // outermost wrapper is a check those callers walk around. One refusal, not a guard per walk.
+    for block in &program.blocks {
+        for s in block.exit.successors() {
+            if s >= program.blocks.len() {
+                return Err(ShaderError::Malformed(
+                    "an exit names a block that is not in this program",
+                ));
+            }
+        }
+    }
     let mut l = Lanes::new(program)?;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();

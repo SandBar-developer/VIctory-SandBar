@@ -365,6 +365,35 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
     .map(|_| ())
 }
 
+/// A program whose exit names a block outside the program: refused, or a panic?
+///
+/// `structure.rs:880` copies `Exit::Jump(t)` into the structured form without a bounds check, and
+/// `lower.rs`'s `exit()` then reads `self.rpo[t]` (a vector the length of `blocks`) and
+/// `self.block[t]`. If either is reached with an outside `t` this panics - one function before the
+/// six predecessor walks that #63 fixes, which is why the note on #63 says #63 alone cannot close
+/// this. Written to find out which, rather than assume.
+///
+/// **It panics today**, and not where the reading above expected: `ir::reverse_postorder` indexes
+/// `seen[s]` with the successor (`ir.rs:1203`), so the report is
+/// `index out of bounds: the len is 1 but the index is 9999`. `build` calls `link` (243) before
+/// `reverse_postorder` (639), so a program coming through `build` is refused by `link_checked` in
+/// #69 first and never reaches it; a `Program` built any other way has nothing in front of it.
+/// Ignored rather than removed: it is the reproduction, and it becomes an ordinary test once the
+/// exits are checked before anything walks them.
+#[test]
+fn a_program_whose_exit_names_a_block_outside_it_is_refused_not_a_panic() {
+    let words = [0xBF81_0000u32];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut p = ir::build(&code, false, 256).expect("a bare s_endpgm builds");
+    p.blocks[0].exit = ir::Exit::Jump(9_999);
+    let st = structure::structure(&p);
+    eprintln!(
+        "structure -> {:?}",
+        st.as_ref().map(|_| "ok").map_err(|e| format!("{e:?}"))
+    );
+    assert!(st.is_err(), "structure must refuse an exit that names a block outside the program");
+}
+
 /// Lowers a compute program with the root parameters `layout` (in user
 /// SGPRs from s0 on) and the used resources `used`.
 pub(super) fn lower_with(
