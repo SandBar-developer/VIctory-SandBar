@@ -988,10 +988,128 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];
     const VGPRS: u32 = 28;
+
+    /// Random and mutated parts are refused or read, never a panic.
+    ///
+    /// `native_programs` is the second parser a container feeds: `XDAT` and `FSPX` payloads, the
+    /// offsets and sizes in them, and the code words each names. A corrupt one of those reaches
+    /// this with the same licence #57 needed, so it is walked the way `Container::parse` and
+    /// `ir::build` are.
+    ///
+    /// Two halves: bytes from nowhere (the parser's own bounds checks) and mutations of a part
+    /// this module's own helpers build (the checks after the first). The fixture is asserted
+    /// rather than skipped, because a `let ... else { return }` would let the second half vanish
+    /// quietly and the test go on passing while testing nothing - which is exactly what happened
+    /// the first time this was written.
+    ///
+    /// Deterministic: a fixed seed and no clock.
+    #[test]
+    fn random_and_mutated_parts_are_refused_or_read_never_a_panic() {
+        let mut rng = Rng::new(0x1234_5678_9ABC_0001);
+        // From nowhere: whatever the parser does with a length it did not choose. Every fourth
+        // one carries the `FSPX` magic, because bytes from nowhere essentially never start with
+        // it and the `fspx_program` branch would otherwise go untouched by this test.
+        for i in 0..1_000 {
+            let len = rng.below(600);
+            let mut bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            if i % 4 == 0 {
+                let magic = b"FSPX";
+                for (at, &b) in magic.iter().enumerate() {
+                    if at < bytes.len() {
+                        bytes[at] = b;
+                    } else {
+                        bytes.push(b);
+                    }
+                }
+            }
+            let _ = native_programs(&bytes);
+        }
+        // Mutations of a part this module's own helpers accept, so they land past the first check.
+        let fixture = xbch(&fssm(&[(HwStage::Ls, &VS_CODE)]));
+        let part = part(&[(KIND_NATIVE, &fixture)]);
+        assert!(
+            native_programs(&part).is_ok_and(|p| !p.is_empty()),
+            "the fixture this module builds is not readable"
+        );
+        let mut read = 0usize;
+        for _ in 0..1_000 {
+            let mut bytes = part.clone();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] ^= 1 << rng.below(8);
+                    }
+                    1 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] = rng.next() as u8;
+                    }
+                    _ => {
+                        let keep = rng.below(bytes.len());
+                        bytes.truncate(keep.max(1));
+                    }
+                }
+            }
+            if native_programs(&bytes).is_ok_and(|p| !p.is_empty()) {
+                read += 1;
+            }
+        }
+        // Only that the spread reaches the reader rather than being refused before it.
+        assert!(read > 0, "no mutated part was read at all");
+    }
+
+    /// The passes after `build` that need a `NativeProgram`: `io::raise` and `resource::track`.
+    ///
+    /// This is where the chain of fuzzed parsers ends - the container, `build` and `structure` are
+    /// covered elsewhere - and it is worth having, because a mutated program reaching these with a
+    /// layout that does not match it is the same shape of accident as #57.
+    #[test]
+    fn mutated_programs_handed_to_the_io_and_resource_passes_never_panic() {
+        let fixture = xbch(&fssm(&[(HwStage::Ls, &VS_CODE)]));
+        let part = part(&[(KIND_NATIVE, &fixture)]);
+        let native = native_programs(&part)
+            .expect("the fixture this module builds is readable")
+            .remove(0);
+        const ENDPGM: u32 = 0xBF81_0000;
+        let seeds: [&[u32]; 2] = [&[ENDPGM], &[0xBF88_0000 | 1, ENDPGM, ENDPGM]];
+        let mut rng = Rng::new(0x0BAD_F00D_1234_0001);
+        let mut built = 0usize;
+        for round in 0..2_000 {
+            let mut words: Vec<u32> = seeds[round % seeds.len()].to_vec();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(3) {
+                    0 => {
+                        let at = rng.below(words.len());
+                        words[at] ^= 1 << rng.below(32);
+                    }
+                    1 => {
+                        let at = rng.below(words.len());
+                        words[at] = rng.next() as u32;
+                    }
+                    _ => {
+                        let at = rng.below(words.len() + 1);
+                        words.insert(at, rng.next() as u32);
+                    }
+                }
+            }
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let Ok(program) = crate::ir::build(&code, native.wave64, native.vgprs) else {
+                continue;
+            };
+            built += 1;
+            // Neither of these is expected to succeed with a layout that was made for another
+            // program; being answered is all that is asked of them.
+            let _ = crate::io::raise(&program, &native);
+            let structured = crate::structure::structure(&program).ok();
+            let _ = crate::resource::track(&program, &native.layout, native.stage, structured.as_ref());
+        }
+        assert!(built > 0, "no mutated program built, so the passes were never reached");
+    }
 
     fn slot(stage: HwStage) -> usize {
         SLOTS.iter().find(|s| s.0 == stage).unwrap().1

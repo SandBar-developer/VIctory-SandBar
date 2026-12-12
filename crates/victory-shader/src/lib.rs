@@ -19,6 +19,9 @@ pub mod resource;
 pub mod spill;
 pub mod structure;
 #[cfg(test)]
+mod test_rng;
+
+#[cfg(test)]
 mod oracle64;
 
 pub use dxbc::{Container, FourCC, Part};

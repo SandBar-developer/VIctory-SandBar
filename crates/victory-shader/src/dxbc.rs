@@ -169,6 +169,7 @@ pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     #[test]
     fn round_trips_parts() {
@@ -178,6 +179,58 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    /// Mutated containers are refused or parsed, never a panic.
+    ///
+    /// This is the layer #57's bytes came in through: a container the title shipped that named a
+    /// block the translator did not have. `build` is fuzzed in `ir.rs`; this fuzzes the container
+    /// around it, seeded from a valid one so the mutations land on the header, the part table and
+    /// the part payloads rather than on bytes the parser rejects at the first check.
+    ///
+    /// Deterministic: a fixed seed and no clock, so a failure names its own input.
+    #[test]
+    fn a_mutated_container_is_refused_or_parsed_never_a_panic() {
+        let seed = build(&[
+            (FourCC::SFI0, &[1, 2, 3, 4]),
+            (FourCC::HASH, &[9; 20]),
+            (FourCC::PSV0, &[7; 33]),
+        ]);
+        let mut rng = Rng::new(0xC0FF_EE12_3456_0001);
+        let mut parsed = 0usize;
+        for _ in 0..2_000 {
+            let mut bytes = seed.clone();
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(5) {
+                    0 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] ^= 1 << rng.below(8);
+                    }
+                    1 => {
+                        let at = rng.below(bytes.len());
+                        bytes[at] = rng.next() as u8;
+                    }
+                    2 => {
+                        let keep = rng.below(bytes.len());
+                        bytes.truncate(keep.max(1));
+                    }
+                    3 => bytes.push(rng.next() as u8),
+                    _ => {
+                        // Aim at a declared size: the part table and the header counts are the
+                        // fields a corrupt container gets wrong.
+                        let at = rng.below(bytes.len().min(48));
+                        bytes[at] = rng.next() as u8;
+                    }
+                }
+            }
+            // Either answer is fine; a panic is the failure this test exists to catch.
+            if Container::parse(&bytes).is_ok() {
+                parsed += 1;
+            }
+        }
+        // Only that the spread reaches the parser rather than being refused before it: a
+        // container of five header words and three parts survives a byte here and there.
+        assert!(parsed > 0, "every mutated container was refused before it parsed");
     }
 
     #[test]

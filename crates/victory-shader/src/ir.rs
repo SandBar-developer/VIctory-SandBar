@@ -1945,6 +1945,7 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_rng::Rng;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -1989,6 +1990,82 @@ mod tests {
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// Mutated programs are refused or built, never a panic.
+    ///
+    /// #57 is the shape of this: bytes from the title's container that do not describe a program
+    /// the translator expected, and a `self.block[q]` that indexed with one of them and took the
+    /// whole preload down. The hand-written cases in this module each pin one such finding; this
+    /// walks a seeded spread of mutations over a few valid programs instead, so a walk that
+    /// indexes with a value it did not check fails here rather than in someone's preload.
+    ///
+    /// Deterministic on purpose - a fixed seed and no clock - so a failure names its own input.
+    #[test]
+    fn a_mutated_program_is_refused_or_built_never_a_panic() {
+        // Programs that build today: one instruction; a branch and a join; a loop with a phi.
+        let seeds: [&[u32]; 3] = [
+            &[S_ENDPGM],
+            &[0xBF88_0000 | 1, S_ENDPGM, S_ENDPGM],
+            &[0xBF88_0000 | 2, 0xBF82_0000 | 1, S_ENDPGM, S_ENDPGM],
+        ];
+        let mut rng = Rng::new(0x5EED_1234_ABCD_0001);
+        let mut built = 0usize;
+        for round in 0..4_000 {
+            let seed = seeds[round % seeds.len()];
+            let mut words: Vec<u32> = seed.to_vec();
+            // One to three mutations: a flipped bit, a replaced word, an inserted word, a splice
+            // from another seed.
+            for _ in 0..1 + rng.below(3) {
+                match rng.below(6) {
+                    0 => {
+                        let at = rng.below(words.len());
+                        words[at] ^= 1 << rng.below(32);
+                    }
+                    1 => {
+                        let at = rng.below(words.len());
+                        words[at] = rng.next() as u32;
+                    }
+                    2 => {
+                        let at = rng.below(words.len() + 1);
+                        words.insert(at, rng.next() as u32);
+                    }
+                    3 => {
+                        // A program that ends between two instructions: the decoder sees a
+                        // partial word, which is what a short read of the title's file gives.
+                        let keep = rng.below(words.len());
+                        words.truncate(keep.max(1));
+                    }
+                    4 => {
+                        // The other direction: trailing words that are not the program's own.
+                        words.push(rng.next() as u32);
+                    }
+                    _ => {
+                        let other = seeds[rng.below(seeds.len())];
+                        let at = rng.below(words.len());
+                        let take = 1 + rng.below(other.len());
+                        for (k, &w) in other.iter().take(take).enumerate() {
+                            if at + k < words.len() {
+                                words[at + k] = w;
+                            }
+                        }
+                    }
+                }
+            }
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            // Either answer is fine; a panic is the failure this test exists to catch.
+            for wave64 in [false, true] {
+                if let Ok(p) = build(&code, wave64, 256) {
+                    built += 1;
+                    // The pass that runs next in production (`structure::structure`), so a
+                    // program that builds but cannot be read structurally is caught here too.
+                    let _ = crate::structure::structure(&p);
+                }
+            }
+        }
+        // Not a claim about the ratio, only that the spread reaches the builder rather than
+        // being refused wholesale before it.
+        assert!(built > 0, "every mutated program was refused before it built");
     }
 
     /// A scalar destination field of 128 or more (a constant's code, not a
